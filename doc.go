@@ -1,2 +1,4 @@
-// Package event_poll 负责管理和处理epoll事件的包
+// Package ddio dispatches nonblocking TCP events to a fixed set of reactors.
+// Callbacks for a connection are serial. Write and Close are safe to call
+// from other goroutines, including after the read callback has returned.
 package ddio

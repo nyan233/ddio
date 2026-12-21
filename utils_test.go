@@ -1,45 +1,20 @@
 package ddio
 
-import (
-	"net"
-	"reflect"
-	"strconv"
-	"testing"
-)
+import "testing"
 
-func TestProtocolParse(t *testing.T) {
-	t.Run("IP_V4", func(t *testing.T) {
-		addr := "tcp://127.0.0.1:8080?level=2"
-		cmpAddr := NetPollConfig{
-			Protocol: TCP_V4,
-			IP:       net.ParseIP("127.0.0.1"),
-			Port:     8080,
+func TestTCPAddress(t *testing.T) {
+	for in, want := range map[string]string{
+		"tcp://127.0.0.1:8080?level=2":                  "127.0.0.1:8080",
+		"tcp://fe80::1029:f994:b74a:7bef:8099?level=10": "[fe80::1029:f994:b74a:7bef]:8099",
+		"[::1]:0": "[::1]:0", ":0": ":0",
+	} {
+		if got, err := tcpAddress(in); err != nil || got != want {
+			t.Errorf("%q: %q %v", in, got, err)
 		}
-		testFn(t, addr, cmpAddr, 2)
-	})
-	t.Run("IP_V6", func(t *testing.T) {
-		addr := "tcp://fe80::1029:f994:b74a:7bef:8099?level=10"
-		cmpAddr := NetPollConfig{
-			Protocol: TCP_V6,
-			IP:       net.ParseIP("fe80::1029:f994:b74a:7bef"),
-			Port:     8099,
+	}
+	for _, addr := range []string{"bad", "127.0.0.1:0?level", "tcp://:1?level=12"} {
+		if _, err := tcpAddress(addr); err == nil {
+			t.Errorf("accepted %q", addr)
 		}
-		testFn(t, addr, cmpAddr, 10)
-	})
-}
-
-func testFn(t *testing.T, addr string, cmpAddr NetPollConfig, cmpLevel int) {
-	parseAddr, argMap, err := parseAddress(addr)
-	if err != nil {
-		t.Error(err)
-		return
-	}
-	if level, _ := strconv.Atoi(argMap["level"]); level != cmpLevel {
-		t.Error("level not equal")
-		return
-	}
-	if !reflect.DeepEqual(parseAddr, cmpAddr) {
-		t.Error("parse addr not equal")
-		return
 	}
 }

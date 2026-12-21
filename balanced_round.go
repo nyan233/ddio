@@ -1,17 +1,8 @@
 package ddio
 
-type RoundBalanced struct {
-	connNumber int64
-}
+import "sync/atomic"
 
-func (r *RoundBalanced) Name() string {
-	return "default-round"
-}
+type RoundBalanced struct{ next atomic.Uint64 }
 
-func (r *RoundBalanced) Target(connLen, fd int) int {
-	if int(r.connNumber) >= connLen {
-		r.connNumber = 0
-	}
-	r.connNumber++
-	return int(r.connNumber - 1)
-}
+func (*RoundBalanced) Name() string          { return "round-robin" }
+func (b *RoundBalanced) Target(n, _ int) int { return int((b.next.Add(1) - 1) % uint64(n)) }

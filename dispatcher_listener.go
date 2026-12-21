@@ -2,121 +2,117 @@ package ddio
 
 import (
 	"context"
-	"runtime"
-	"sync"
-	"syscall"
+	"errors"
+	"net"
+	"net/netip"
+	"time"
+
+	sock "github.com/nyan233/ddio/internal/conn_handler"
 )
 
-// ListenerMultiEventDispatcher 主多路事件派发器
-type ListenerMultiEventDispatcher struct {
-	// 提升关闭的速度
-	wg *sync.WaitGroup
-	// 子Reactor的Count
-	subWg sync.WaitGroup
-	// context用于通知关闭
-	// 该Context也会一起被派生到子Reactor中
-	// 所以上层调用CancelFunc时，子Reactor也会感受到关闭事件
-	ctx     context.Context
-	handler ListenerEventHandler
-	poll    EventLoop
-	// 与监听事件多路事件派发器绑定的连接多路事件派发器
-	connMds []*ConnMultiEventDispatcher
-	// 一些主多路事件派发器的配置
-	config *ListenerConfig
+type listener interface {
+	accept() (socket, error)
+	Addr() net.Addr
+	Close() error
 }
 
-func NewListenerMultiEventDispatcher(ctx context.Context, wg *sync.WaitGroup, handler ListenerEventHandler, config *ListenerConfig) (*ListenerMultiEventDispatcher, error) {
-	lmed := &ListenerMultiEventDispatcher{}
-	// 启动绑定的从多路事件派发器
-	nMds := runtime.NumCPU()
-	if nMds > MAX_SLAVE_LOOP_SIZE {
-		nMds = MAX_SLAVE_LOOP_SIZE
+type socket struct {
+	fd            int
+	local, remote netip.AddrPort
+}
+
+func (e *Engine) acceptLoop(l listener) {
+	defer e.workers.Done()
+	for {
+		s, err := l.accept()
+		if err != nil {
+			if e.ctx.Err() != nil {
+				return
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Temporary() {
+				e.report(err)
+				select {
+				case <-e.ctx.Done():
+					return
+				case <-time.After(20 * time.Millisecond):
+					continue
+				}
+			}
+			e.stop(err)
+			return
+		}
+		if _, err = e.register(s, nil, nil); err != nil && e.ctx.Err() == nil {
+			e.report(err)
+		}
 	}
-	// 所有子Goroutine共享的Pool
-	pool := sync.Pool{
-		New: func() interface{} {
-			return make([]byte, BUFFER_SIZE)
-		},
+}
+
+func (e *Engine) register(s socket, session any, ready chan error) (*TCPConn, error) {
+	e.balanceMu.Lock()
+	target := e.cfg.Balance.Target(len(e.loops), s.fd)
+	e.balanceMu.Unlock()
+	if target < 0 || target >= len(e.loops) {
+		sock.Close(s.fd)
+		return nil, ErrInvalidTarget
 	}
-	connMds := make([]*ConnMultiEventDispatcher, nMds)
-	connConfig := config.ConnEHd.OnInit()
-	// Sub-Reactor WaitGroup
-	lmed.subWg = sync.WaitGroup{}
-	lmed.subWg.Add(nMds)
-	for i := 0; i < len(connMds); i++ {
-		subCtx := context.WithValue(ctx, 0, 0)
-		tmp, err := NewConnMultiEventDispatcher(subCtx, &lmed.subWg, config.ConnEHd, connConfig)
-		tmp.bufferPool = &pool
+	r := e.loops[target]
+	c := &TCPConn{socket: s, r: r, id: e.next.Add(1), session: session, ready: ready, dirty: true}
+	if !r.enqueue(c) {
+		sock.Close(s.fd)
+		return nil, ErrEngineClosed
+	}
+	return c, nil
+}
+
+// Dial establishes a connection and waits for OnOpen. Do not call it
+// synchronously from a callback running on this engine.
+func (e *Engine) Dial(ctx context.Context, address string) (Conn, error) {
+	return e.DialWithSession(ctx, address, nil)
+}
+
+// DialWithSession installs session before OnOpen and the first read.
+func (e *Engine) DialWithSession(ctx context.Context, address string, session any) (Conn, error) {
+	addr, err := tcpAddress(address)
+	if err != nil {
+		return nil, err
+	}
+	if e.ctx.Err() != nil {
+		return nil, ErrEngineClosed
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-e.ctx.Done():
+			cancel()
+		}
+	}()
+	s, err := dialSocket(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	return e.attach(ctx, s, session)
+}
+
+func (e *Engine) attach(ctx context.Context, s socket, session any) (Conn, error) {
+	done := make(chan error, 1)
+	c, err := e.register(s, session, done)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case err = <-done:
 		if err != nil {
 			return nil, err
 		}
-		connMds[i] = tmp
-	}
-	lmed.wg = wg
-	lmed.ctx = ctx
-	lmed.connMds = connMds
-	lmed.handler = handler
-	lmed.config = config
-	poller, err := NewPoller()
-	if err != nil {
-		logger.ErrorFromErr(err)
-		return nil, err
-	}
-	lmed.poll = poller
-	initEvent, err := lmed.handler.OnInit(config.NetPollConfig)
-	if err != nil {
-		return nil, err
-	}
-	err = lmed.poll.With(*initEvent)
-	if err != nil {
-		return nil, err
-	}
-	go lmed.openLoop()
-	return lmed, nil
-}
-
-func (l *ListenerMultiEventDispatcher) openLoop() {
-	defer func() {
-		l.wg.Done()
-	}()
-	receiver := make([]Event, 1)
-	for {
-		// 在事件循环里检测关闭
-		select {
-		case <-l.ctx.Done():
-			// 触发主多路事件派发器的定义的错误回调函数
-			// 因为负责监听连接的Fd只有一个，所以直接取就好
-			l.handler.OnError(l.poll.AllEvents()[0], ErrorEpollClosed)
-			// 等待绑定的子Reactor关闭
-			l.subWg.Wait()
-			// 关闭Poller
-			// TODO 想办法传递Poller关闭时的错误
-			_ = l.poll.Exit()
-			return
-		default:
-			break
-		}
-		events, err := l.poll.Exec(receiver, EVENT_LOOP_SLEEP)
-		if events == 0 {
-			continue
-		}
-		if err != syscall.EAGAIN && err != nil {
-			break
-		}
-		event := receiver[0]
-		connFd, err := l.handler.OnAccept(event)
-		if err != nil {
-			logger.ErrorFromString("accept error: " + err.Error())
-			continue
-		}
-		connEvent := &Event{
-			sysFd: int32(connFd),
-			event: EVENT_READ | EVENT_CLOSE | EVENT_ERROR,
-		}
-		n := l.config.Balance.Target(len(l.connMds), connFd)
-		err = l.connMds[n].AddConnEvent(connEvent)
-		if err != nil {
-			logger.ErrorFromString("add connection event error : " + err.Error())
-		}
+		return c, nil
+	case <-ctx.Done():
+		c.terminate(ctx.Err())
+		return nil, ctx.Err()
+	case <-e.ctx.Done():
+		c.terminate(ErrEngineClosed)
+		return nil, ErrEngineClosed
 	}
 }

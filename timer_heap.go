@@ -1,139 +1,96 @@
 package ddio
 
 import (
-	"errors"
-	"github.com/nyan233/ddio/container"
-	"github.com/nyan233/ddio/internal"
-	"sync"
-	"sync/atomic"
+	"container/heap"
+	"os"
 	"time"
 )
 
-var (
-	// ErrTimerClosed 时间堆已经被关闭
-	ErrTimerClosed = errors.New("timer is closed")
-	// ErrTimerFull 时间堆的定时任务数量已经到达设定的最大值
-	ErrTimerFull = errors.New("time is full")
-)
+// Requested times are protected by the connection lock. Only the reactor
+// touches due and index. Updating a deadline never creates a stale heap entry.
+type deadlines struct {
+	c                *TCPConn
+	read, write, due time.Time
+	index            int
+}
+type timerHeap []*deadlines
 
-/*
-基于小顶堆的定时器的实现
-该实现是线程安全的
-TODO 该定时器的实现在百万/千万级别的任务处理时延迟明显，考虑用工作池来优化
-*/
-type ddTimer struct {
-	mu sync.Mutex
-	// 底层的小顶堆
-	lHeap *container.LittleHeap
-	// 触发的阈值
-	click time.Duration
-	// std Ticker
-	ticker *time.Ticker
-	// 关闭标志
-	closed int64
-	// 活跃定时任务的最大数量
-	maxSize int
-	// 绑定的工作池
-	wp *internal.WorkerPool
+func (h timerHeap) Len() int           { return len(h) }
+func (h timerHeap) Less(i, j int) bool { return h[i].due.Before(h[j].due) }
+func (h timerHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i]; h[i].index = i; h[j].index = j }
+func (h *timerHeap) Push(x any)        { d := x.(*deadlines); d.index = len(*h); *h = append(*h, d) }
+func (h *timerHeap) Pop() any {
+	n := len(*h) - 1
+	d := (*h)[n]
+	(*h)[n] = nil
+	*h = (*h)[:n]
+	d.index = -1
+	return d
 }
 
-type timerData [2]interface{}
-
-func newDDTimer(initTime time.Duration, click time.Duration, wpSize, wpBufSize, maxSize int) *ddTimer {
-	ticker := time.NewTicker(click)
-	wp := internal.NewWorkerPool(wpSize, wpBufSize, timerHandle, func(_ error) {
-		return
-	})
-	ddt := &ddTimer{
-		lHeap:   container.NewLittleHeap(1 << 8),
-		click:   initTime,
-		ticker:  ticker,
-		wp:      wp,
-		maxSize: maxSize,
+func (c *TCPConn) SetDeadline(t time.Time) error      { return c.setDeadline(t, true, true) }
+func (c *TCPConn) SetReadDeadline(t time.Time) error  { return c.setDeadline(t, true, false) }
+func (c *TCPConn) SetWriteDeadline(t time.Time) error { return c.setDeadline(t, false, true) }
+func (c *TCPConn) setDeadline(t time.Time, read, write bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing {
+		return ErrConnClosed
 	}
-	go ddt.OpenTimerLoop()
-	return ddt
-}
-
-func timerHandle(data interface{}) error {
-	elem := data.(container.TimeoutElem)
-	td := elem.Data.(timerData)
-	uData := td[0]
-	uTimer := td[1].(TimerTask)
-	uTimer(uData, elem.TimeOut)
-	return nil
-}
-
-// AddTimer isAbsTimeOut == true则意味着这个超时值是绝对时间
-func (t *ddTimer) AddTimer(isAbsTimeOut bool, timeOut time.Duration, data interface{}, timer TimerTask) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if atomic.LoadInt64(&t.closed) == 1 {
-		return ErrTimerClosed
-	}
-	if t.maxSize <= t.lHeap.Size() {
-		return ErrTimerFull
-	}
-	t.lHeap.Insert(container.TimeoutElem{
-		TimeOut: func() time.Duration {
-			if isAbsTimeOut {
-				return timeOut
-			}
-			return t.click + timeOut
-		}(),
-		Data: timerData{
-			data,
-			timer,
-		},
-	})
-	return nil
-}
-
-// Click 如果要检查多个过期Timer，调用者需要将timeOut设置为0重复检查
-// 这是从内存复用的角度考虑
-func (t *ddTimer) Click(timeOut time.Duration) (elem container.TimeoutElem) {
-	if t.lHeap.IsEmpty() {
-		return container.TimeoutElem{}
-	}
-	t.click += timeOut
-	topTimeOut := t.lHeap.Peek().TimeOut
-	// 到点则触发到期
-	if t.click >= topTimeOut {
-		elem = t.lHeap.DelTop()
-	}
-	return
-}
-
-func (t *ddTimer) ResetClick() {
-	t.mu.Lock()
-	t.click = 0
-	t.mu.Unlock()
-}
-
-func (t *ddTimer) Close() error {
-	if !atomic.CompareAndSwapInt64(&t.closed, 0, 1) {
-		return ErrTimerClosed
-	}
-	t.ticker.Stop()
-	t.wp.Stop()
-	return nil
-}
-
-// OpenTimerLoop 循环处理到期事件
-func (t *ddTimer) OpenTimerLoop() {
-	for {
-		select {
-		case <-t.ticker.C:
-			t.mu.Lock()
-			for elem := t.Click(time.Millisecond); elem.Data != nil; {
-				t.wp.PushTask(elem)
-				elem = t.Click(0)
-			}
-			t.mu.Unlock()
-		default:
-			if atomic.LoadInt64(&t.closed) == 1 {
-				return
-			}
+	if c.deadlines == nil {
+		if t.IsZero() {
+			return nil
 		}
+		c.deadlines = &deadlines{c: c, index: -1}
 	}
+	if read {
+		c.deadlines.read = t
+	}
+	if write {
+		c.deadlines.write = t
+	}
+	c.notifyLocked()
+	return nil
+}
+
+func (r *reactor) updateTimer(c *TCPConn) {
+	d := c.deadlines
+	if d == nil {
+		return
+	}
+	due := d.read
+	if due.IsZero() || !d.write.IsZero() && d.write.Before(due) {
+		due = d.write
+	}
+	if due.IsZero() || c.closing {
+		if d.index >= 0 {
+			heap.Remove(&r.timers, d.index)
+		}
+		c.deadlines = nil
+		return
+	}
+	d.due = due
+	if d.index < 0 {
+		heap.Push(&r.timers, d)
+	} else {
+		heap.Fix(&r.timers, d.index)
+	}
+}
+
+func (r *reactor) timeout() time.Duration {
+	for len(r.timers) > 0 {
+		t := r.timers[0]
+		if delay := time.Until(t.due); delay > 0 {
+			return delay
+		}
+		c := t.c
+		c.mu.Lock()
+		r.updateTimer(c) // an extension or cancellation may already be queued
+		if t.index >= 0 && time.Until(t.due) <= 0 {
+			c.failLocked(os.ErrDeadlineExceeded)
+			r.updateTimer(c)
+		}
+		c.mu.Unlock()
+	}
+	return -1
 }

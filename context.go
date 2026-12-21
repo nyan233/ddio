@@ -1,1 +1,34 @@
 package ddio
+
+import "sync/atomic"
+
+// Stats is a point-in-time snapshot. MappedBytes includes reclaimed address
+// ranges and is not the resident set size.
+type Stats struct {
+	DirectWrites, BufferedWrites uint64
+	Connections                  int64
+	QueuedBytes                  int64
+	InUseBytes                   int64
+	MappedBytes                  int64
+	ReclaimedBytes               int64
+	TrimFailures                 int64
+	WriteInterestChanges         int64
+}
+
+type counters struct {
+	connections, queued, inUse, mapped, reclaimed, trimFailures, changes atomic.Int64
+}
+
+func (e *Engine) Stats() Stats {
+	c := &e.pool.stats
+	stats := Stats{
+		Connections: c.connections.Load(), QueuedBytes: c.queued.Load(), InUseBytes: c.inUse.Load(),
+		MappedBytes: c.mapped.Load(), ReclaimedBytes: c.reclaimed.Load(), TrimFailures: c.trimFailures.Load(),
+		WriteInterestChanges: c.changes.Load(),
+	}
+	for _, r := range e.loops {
+		stats.DirectWrites += r.direct.Load()
+		stats.BufferedWrites += r.buffered.Load()
+	}
+	return stats
+}

@@ -1,14 +1,21 @@
 package ddio
 
-type Event struct {
-	sysFd int32
-	event EventFlags
+import "time"
+
+// Only wake is called from another thread. ID zero is reserved for wakeups.
+type poller interface {
+	name() Backend
+	add(fd int, id uint64) error
+	setWrite(c *TCPConn, on bool) error
+	remove(fd int)
+	wait([]event, time.Duration) (int, error)
+	wake() error
+	close()
 }
 
-func (e Event) fd() int32 {
-	return e.sysFd
-}
-
-func (e Event) Flags() EventFlags {
-	return e.event
+type event struct {
+	id          uint64
+	read, write bool
+	completed   int
+	err         error
 }

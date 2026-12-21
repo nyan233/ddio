@@ -2,66 +2,13 @@
 
 package ddio
 
-import (
-	"golang.org/x/sys/unix"
-	"time"
-)
+import "golang.org/x/sys/unix"
 
-// Epoll Flags
-const (
-	EPOLLIN      = unix.EPOLLIN
-	EPOLLET      = unix.EPOLLET
-	EPOLLONESHOT = unix.EPOLLONESHOT
-)
-
-type epoll struct {
-	epfd int
-}
-
-func NewEpoll() (*epoll, error) {
-	fd, err := unix.EpollCreate1(0)
-	if err != nil {
-		return nil, err
+// Pack the registration ID into the 64-bit data union, never a Go pointer.
+func (p *epoll) control(op, fd int, id uint64, on bool) error {
+	ev := unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP, Fd: int32(id), Pad: int32(id >> 32)}
+	if on {
+		ev.Events |= unix.EPOLLOUT
 	}
-	ep := &epoll{
-		epfd: fd,
-	}
-	return ep, nil
-}
-
-func (e *epoll) AddEvent(ev *Event) error {
-	epollEvent := unix.EpollEvent{
-		Events: uint32(ev.Flags()),
-		Fd:     ev.fd(),
-	}
-	err := unix.EpollCtl(e.epfd, unix.EPOLL_CTL_ADD, int(epollEvent.Fd), &epollEvent)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func (e *epoll) Wait(events []unix.EpollEvent, msec time.Duration) (n int, err error) {
-	n, err = unix.EpollWait(e.epfd, events, int(msec))
-	return
-}
-
-func (e *epoll) DelEvent(ev *Event) error {
-	epollEvent := unix.EpollEvent{
-		Events: uint32(ev.Flags()),
-		Fd:     ev.fd(),
-	}
-	err := unix.EpollCtl(e.epfd, unix.EPOLL_CTL_DEL, int(epollEvent.Fd), &epollEvent)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func (e *epoll) ModEvent(ev *Event) error {
-	epollEvent := unix.EpollEvent{
-		Events: uint32(ev.Flags()),
-		Fd:     ev.fd(),
-	}
-	return unix.EpollCtl(e.epfd, unix.EPOLL_CTL_MOD, int(epollEvent.Fd), &epollEvent)
+	return unix.EpollCtl(p.fd, op, fd, &ev)
 }

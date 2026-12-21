@@ -2,92 +2,140 @@ package ddio
 
 import (
 	"context"
-	"errors"
-	"runtime"
-	"strconv"
-	"strings"
+	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
-// Engine 实例
+// Engine owns its listeners and a single bounded set of reactors.
 type Engine struct {
-	// 引擎绑定的多个监听多路事件派发器
-	mds []*ListenerMultiEventDispatcher
-	// 配置参数
-	config *NetPollConfig
-	// Main-Reactor & Sub-Reactor的Context取消函数
-	cancelFn context.CancelFunc
-	// Main-Reactor & Sub-Reactor的关闭计数
-	wg sync.WaitGroup
+	cfg       EngineConfig
+	ctx       context.Context
+	cancel    context.CancelFunc
+	pool      *globalPool
+	loops     []*reactor
+	listeners []listener
+	next      atomic.Uint64
+	balanceMu sync.Mutex
+	workers   sync.WaitGroup
+	once      sync.Once
+	done      chan struct{}
+	err       error
 }
 
-func NewEngine(handler ListenerEventHandler, config *EngineConfig) (*Engine, error) {
-	engine := &Engine{}
-	nMds := runtime.NumCPU()
-	if nMds > MAX_MASTER_LOOP_SIZE {
-		nMds = MAX_MASTER_LOOP_SIZE
+// NewEngine starts the loops only after all resources have been acquired.
+func NewEngine(cfg EngineConfig) (*Engine, error) {
+	if err := cfg.defaults(); err != nil {
+		return nil, err
 	}
-	engine.mds = make([]*ListenerMultiEventDispatcher, nMds)
-	// 程序是否监听了多个端口
-	var isMultiAddr = len(config.MultiAddr) > 1
-	netPollConfigs := make([]NetPollConfig, 0, len(config.MultiAddr))
-	argMaps := make(map[int]map[string]string, len(config.MultiAddr))
-	for k, v := range config.MultiAddr {
-		netPollConfig, argMap, err := parseAddress(v)
-		argMaps[k] = argMap
-		netPollConfig.IsMultiAddr = isMultiAddr
-		if err != nil {
-			return nil, err
-		}
-		netPollConfigs = append(netPollConfigs, netPollConfig)
-	}
-	// 根据设置的Level来分配监听线程的数量
-	addrNMds := make(map[int]int, len(config.MultiAddr))
-	var newNMds int
-	for k, v := range argMaps {
-		for k2, v2 := range v {
-			if strings.EqualFold(k2, "level") {
-				level, err := strconv.Atoi(v2)
-				if err != nil {
-					return nil, errors.New("level is bad value")
-				}
-				level = nMds * level / 10
-				if level == 0 {
-					level = 1
-				}
-				addrNMds[k] = level
-				newNMds += level
-			}
-		}
-	}
-	// 根据新确定的监听线程数量调整mds
-	engine.mds = make([]*ListenerMultiEventDispatcher, 0, newNMds)
-	// context
 	ctx, cancel := context.WithCancel(context.Background())
-	engine.cancelFn = cancel
-	// WaitGroup
-	engine.wg = sync.WaitGroup{}
-	engine.wg.Add(newNMds)
-	// 创建对应数量的监听线程
-	for k, v := range addrNMds {
-		for i := 0; i < v; i++ {
-			tmp, err := NewListenerMultiEventDispatcher(ctx, &engine.wg, handler, &ListenerConfig{
-				ConnEHd:       config.ConnHandler,
-				Balance:       config.NBalance(),
-				NetPollConfig: &netPollConfigs[k],
-			})
-			if err != nil {
-				return nil, err
-			}
-			engine.mds = append(engine.mds, tmp)
+	e := &Engine{cfg: cfg, ctx: ctx, cancel: cancel, pool: newGlobalPool(cfg.Reactors, cfg.PoolSize), done: make(chan struct{})}
+	if err := e.init(); err != nil {
+		cancel()
+		for _, l := range e.listeners {
+			l.Close()
 		}
+		for _, r := range e.loops {
+			r.p.close()
+		}
+		e.pool.close()
+		return nil, err
 	}
-
-	return engine, nil
+	e.workers.Add(len(e.listeners) + len(e.loops))
+	for _, r := range e.loops {
+		go r.run()
+	}
+	for _, l := range e.listeners {
+		go e.acceptLoop(l)
+	}
+	go e.finish()
+	return e, nil
 }
 
-func (e *Engine) Close() error {
-	e.cancelFn()
-	e.wg.Wait()
+func (e *Engine) init() error {
+	for i := 0; i < e.cfg.Reactors; i++ {
+		p, err := openPoller(e.cfg)
+		if err != nil {
+			return err
+		}
+		r := &reactor{e: e, p: p, pool: &e.pool.locals[i], conns: make(map[uint64]*TCPConn)}
+		if e.cfg.Handler.OnRead == nil {
+			r.readBuf = make([]byte, e.cfg.ReadBufferSize)
+		}
+		e.loops = append(e.loops, r)
+	}
+	for _, addr := range e.cfg.MultiAddr {
+		a, err := tcpAddress(addr)
+		if err != nil {
+			return err
+		}
+		l, err := listenTCP(a)
+		if err != nil {
+			return err
+		}
+		e.listeners = append(e.listeners, l)
+	}
 	return nil
 }
+
+// Addrs returns the bound addresses, including OS-assigned ports.
+func (e *Engine) Addrs() []net.Addr {
+	out := make([]net.Addr, len(e.listeners))
+	for i, l := range e.listeners {
+		out[i] = l.Addr()
+	}
+	return out
+}
+
+func (e *Engine) Backend() Backend { return e.loops[0].p.name() }
+
+func (e *Engine) report(err error) {
+	if f := e.cfg.OnError; f != nil {
+		f(err)
+	}
+}
+
+// Stop initiates shutdown and is safe from callbacks.
+func (e *Engine) Stop() { e.stop(nil) }
+func (e *Engine) stop(err error) {
+	e.once.Do(func() {
+		e.err = err
+		e.cancel()
+		for _, l := range e.listeners {
+			l.Close()
+		}
+		for _, r := range e.loops {
+			r.stop()
+		}
+	})
+}
+
+func (e *Engine) finish() {
+	if e.cfg.TrimInterval > 0 {
+		tick := time.NewTicker(e.cfg.TrimInterval)
+		defer tick.Stop()
+	loop:
+		for {
+			select {
+			case <-tick.C:
+				if err := e.Trim(); err != nil {
+					e.report(err)
+				}
+			case <-e.ctx.Done():
+				break loop
+			}
+		}
+	} else {
+		<-e.ctx.Done()
+	}
+	e.workers.Wait()
+	if err := e.pool.close(); err != nil && e.err == nil {
+		e.err = err
+	}
+	close(e.done)
+}
+
+// Wait waits for shutdown. Use Stop instead of Wait or Close inside callbacks.
+func (e *Engine) Wait() error  { <-e.done; return e.err }
+func (e *Engine) Close() error { e.Stop(); return e.Wait() }

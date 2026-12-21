@@ -1,40 +1,40 @@
 package ddio
 
 import (
-	"math/rand"
-	"sync"
+	"errors"
+	"net"
+	"os"
 	"testing"
 	"time"
 )
 
-func TestTimer(t *testing.T) {
-	now := time.Duration(time.Now().UnixNano())
-	// 添加100万个超时事件
-	rand.Seed(time.Now().UnixNano())
-	nEvent := 1000000
-	timer := newDDTimer(now, time.Millisecond, 64, 1024*1024, nEvent)
-	var wg sync.WaitGroup
-	mu := sync.Mutex{}
-	wg.Add(nEvent)
-	// 统计生成的最大超时时间
-	var maxTimeOut time.Duration
-	var fn TimerTask = func(data interface{}, timeOut time.Duration) {
-		mu.Lock()
-		if timeOut > maxTimeOut {
-			maxTimeOut = timeOut
+func TestDeadlineUpdate(t *testing.T) {
+	ch := make(chan error, 1)
+	e, err := NewEngine(EngineConfig{MultiAddr: []string{"127.0.0.1:0"}, Reactors: 1, Handler: Handler{
+		OnOpen: func(c Conn) {
+			c.SetReadDeadline(time.Now().Add(time.Millisecond))
+			c.SetReadDeadline(time.Time{})
+			c.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+		},
+		OnRead:  func(c Conn) {},
+		OnClose: func(_ Conn, err error) { ch <- err },
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	start := time.Now()
+	client, err := net.DialTimeout("tcp", e.Addrs()[0].String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	select {
+	case err := <-ch:
+		if !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) < 45*time.Millisecond {
+			t.Fatal(err, time.Since(start))
 		}
-		wg.Done()
-		mu.Unlock()
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadline did not fire")
 	}
-	for i := 0; i < nEvent; i++ {
-		timer.AddTimer(false, time.Millisecond*time.Duration(rand.Intn(1000)+1), 10, fn)
-	}
-	// 触发这些超时事件
-	wg.Wait()
-	t.Log(maxTimeOut - now)
-}
-
-func TestStdTimer(t *testing.T) {
-	timer := time.NewTimer(time.Second * 1)
-	<-timer.C
 }

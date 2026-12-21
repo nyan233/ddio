@@ -2,95 +2,85 @@ package ddio
 
 import (
 	"errors"
+	"io"
 	"net"
-	"sync/atomic"
-	"time"
+	"sync"
+	"syscall"
+
+	sock "github.com/nyan233/ddio/internal/conn_handler"
 )
 
-var (
-	ErrConnClosed = errors.New("conn is closed")
-)
-
+// TCPConn remains valid through OnClose. The mutex guards descriptor lifetime,
+// FIFO order, session and requested deadlines. No callback runs under it.
 type TCPConn struct {
-	// 文件描述符
-	// fd必须确保没有被dup之类的系统调用复制
-	rawFd int
-	// 读缓冲
-	rBytes []byte
-	// 写缓冲
-	wBytes     []byte
-	hd         AfterHandler
-	nextNBlock int
-	// 告诉事件循环，用户代码已经将连接关闭
-	closed uint32
-	//bigMemPool *MemoryPool
-	//bufferPool *sync.Pool
-	// 注册的专门用于扩容缓存区的函数
-	appendFn func(oldBuf []byte) (newBuf []byte, bl bool)
-	// 用于释放缓存区空间的函数
-	freeFn func(buf []byte)
-	// sync.Pool分配的缓冲元素
-	//buf *bufferElem
-	addr net.Addr
-	// 定时器，用于设置连接死线相关功能
-	timer *ddTimer
+	socket
+	r          *reactor
+	id         uint64
+	mu         sync.Mutex
+	session    any
+	head, tail *segment
+	pending    int
+	deadlines  *deadlines
+	cause      error
+	ready      chan error
+
+	closing, dirty, watching   bool
+	inFlight, opened, finished bool
 }
 
-func (T *TCPConn) TakeReadBytes() []byte {
-	return T.rBytes
+func (c *TCPConn) ID() uint64           { return c.id }
+func (c *TCPConn) LocalAddr() net.Addr  { return net.TCPAddrFromAddrPort(c.local) }
+func (c *TCPConn) RemoteAddr() net.Addr { return net.TCPAddrFromAddrPort(c.remote) }
+func (c *TCPConn) SetSession(v any) {
+	c.mu.Lock()
+	if !c.finished {
+		c.session = v
+	}
+	c.mu.Unlock()
 }
+func (c *TCPConn) Session() any    { c.mu.Lock(); defer c.mu.Unlock(); return c.session }
+func (c *TCPConn) isClosing() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.closing }
 
-func (T *TCPConn) TakeWriteBuffer() *[]byte {
-	if cap(T.wBytes) == 0 {
-		return nil
-	} else {
-		return &T.wBytes
+func (c *TCPConn) notifyLocked() {
+	if !c.dirty {
+		c.dirty = true
+		c.r.enqueue(c)
 	}
 }
-
-func (T *TCPConn) WriteBytes(p []byte) {
-	for len(p)+len(T.wBytes) > cap(T.wBytes) {
-		newBuf, bl := T.appendFn(T.wBytes)
-		if bl {
-			T.wBytes = newBuf
-		} else {
-			oldBuf := T.wBytes
-			T.wBytes = make([]byte, 0, cap(oldBuf)*2)
-			T.wBytes = append(T.wBytes, oldBuf...)
-			T.freeFn(oldBuf)
-		}
+func (c *TCPConn) failLocked(err error) {
+	if c.closing {
+		return
 	}
-	T.wBytes = append(T.wBytes, p...)
+	c.closing = true
+	c.cause = err
+	c.notifyLocked()
 }
+func (c *TCPConn) terminate(err error) { c.mu.Lock(); c.failLocked(err); c.mu.Unlock() }
 
-func (T *TCPConn) RegisterAfterHandler(hd AfterHandler) {
-	T.hd = hd
-}
+// Close rejects new I/O immediately. The reactor drops queued bytes.
+func (c *TCPConn) Close() error { c.terminate(nil); return nil }
 
-func (T *TCPConn) Next(nBlock int) {
-	T.nextNBlock = nBlock
-}
+func wouldBlock(err error) bool { return sock.WouldBlock(err) }
 
-// Close 设置一个关闭标志，事件循环会审查这个标志，在写入完缓存区的数据或者出错时会将其关闭
-func (T *TCPConn) Close() error {
-	if !atomic.CompareAndSwapUint32(&T.closed, 0, 1) {
-		return ErrConnClosed
+// Read makes one nonblocking read. A temporary lack of data returns EAGAIN.
+func (c *TCPConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing {
+		return 0, ErrConnClosed
 	}
-	return nil
-}
-
-func (T *TCPConn) Addr() net.Addr {
-	return T.addr
-}
-
-func (T *TCPConn) timeoutHandler(data interface{}, timeOut time.Duration) {
-	_ = T.Close()
-}
-
-func (T *TCPConn) SetDeadLine(deadline time.Duration) error {
-	return T.timer.AddTimer(true, deadline, 0, T.timeoutHandler)
-}
-
-func (T *TCPConn) SetTimeout(timeout time.Duration) error {
-	return T.timer.AddTimer(false, timeout, 0, T.timeoutHandler)
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n, err := sock.Read(c.fd, p)
+	if n < 0 {
+		n = 0
+	}
+	if err == nil && n == 0 {
+		err = io.EOF
+	}
+	if err != nil && !wouldBlock(err) && !errors.Is(err, syscall.EINTR) {
+		c.failLocked(err)
+	}
+	return n, err
 }

@@ -1,11 +1,15 @@
 package ddio
 
 import (
-	"github.com/zbh255/bilog"
-	"os"
+	"errors"
+	"net"
 )
 
 var (
-	logger bilog.Logger = bilog.NewLogger(os.Stdout, bilog.PANIC, bilog.WithTimes(), bilog.WithCaller(),
-		bilog.WithTopBuffer(0), bilog.WithLowBuffer(0))
+	ErrConnClosed         = net.ErrClosed
+	ErrEngineClosed       = errors.New("ddio: engine closed")
+	ErrWriteBufferFull    = errors.New("ddio: write buffer limit reached")
+	ErrMemoryPoolFull     = errors.New("ddio: pool capacity exhausted")
+	ErrBackendUnavailable = errors.New("ddio: backend unavailable")
+	ErrInvalidTarget      = errors.New("ddio: invalid reactor index")
 )

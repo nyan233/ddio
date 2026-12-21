@@ -1,5 +1,64 @@
 # ddio
-ddio是`nyan`内部使用的高性能事件库，它关注海量长/短连接下的性能
+
+ddio 是一个面向 TCP 长连接的 Go 事件库。应用可以在可读时使用自己的 Reader，也可以直接接收字节切片。连接固定归属一个 Reactor，业务 goroutine 可以在读回调结束后继续写响应。
+
+本分支是重构预览版，连接与事件接口有不兼容变更。详细约定见[重构设计与验收标准](docs/refactor.md)，实测范围和待验证项见[预览版记录](docs/preview.md)。
+
+## 快速试用
+
+```sh
+go run ./example/http-echo
+```
+
+另开终端执行 `curl http://127.0.0.1:8080/`，应收到 `Hello World!`。示例只处理无请求体的 HTTP GET。带 pprof 的版本通过 `go run ./example/http-echo-pprof` 启动，诊断端口绑定在 `127.0.0.1:9090`。
+
+## 最小 TCP 回显
+
+```go
+package main
+
+import (
+    "log"
+
+    "github.com/nyan233/ddio"
+)
+
+func main() {
+    engine, err := ddio.NewEngine(ddio.EngineConfig{
+        MultiAddr: []string{"127.0.0.1:9000"},
+        Handler: ddio.Handler{
+            OnData: func(c ddio.Conn, p []byte) {
+                if _, err := c.Write(p); err != nil {
+                    log.Print(err)
+                }
+            },
+        },
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    log.Printf("listening on %v with %s", engine.Addrs(), engine.Backend())
+    if err := engine.Wait(); err != nil {
+        log.Fatal(err)
+    }
+}
+```
+
+- `NewEngine` 直接启动监听。省略 `MultiAddr` 可创建客户端，使用 `Dial(ctx, addr)` 或 `DialWithSession(ctx, addr, state)` 建连。Unix 下可用 `Attach` 接管已有 TCP 连接。
+- `OnRead` 优先。回调中自行调用非阻塞 `Read`，暂时无数据会返回 `EAGAIN`。仅配置 `OnData` 时，同一 Reactor 复用一块缓冲，跨回调保留数据必须复制。应用负责分帧。
+- `Write` 可并发调用。成功返回后可立即复用输入，未发送的后缀由库持有。达到积压上限会关闭该连接并返回 `ErrWriteBufferFull`。关闭会丢弃待发数据。
+- 同一条连接的回调串行执行。耗时业务移交给工作线程。回调内可调用 `Conn.Close` 或 `Engine.Stop`，在循环外使用 `Engine.Wait` 或 `Engine.Close` 等待退出。
+- 通过 `Engine.Stats()` 查看连接数、排队字节、直写次数、映射容量等。使用 `Engine.Trim()` 回收整组空闲页。
+
+## 测试与接入
+
+```sh
+go test ./...
+go test -race ./...
+go test -run '^$' -bench BenchmarkPoolFIFO -benchmem .
+```
+
+[LittleRPC 适配模块](integration/littlerpc/README.md) 单独管理依赖与测试。使用 `ddio_tcp` 可以分别切换客户端或服务端。
 
 ## Thanks
 感谢这些项目，本项目的一些想法从这些项目借鉴
