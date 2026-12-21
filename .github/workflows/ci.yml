@@ -1,0 +1,64 @@
+name: Go CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: go-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Go ${{ matrix.go }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+        go: ['1.25.x']
+        include:
+          - os: ubuntu-24.04
+            go: '1.19.x'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: |
+            go.sum
+            integration/littlerpc/go.sum
+      - name: Native TCP tests
+        run: |
+          go version
+          go test -v -count=1 -timeout=2m ./... 2>&1 | tee native.log
+      - name: Race detector
+        if: matrix.go == '1.25.x'
+        run: go test -race -count=1 -timeout=3m ./... 2>&1 | tee race.log
+      - name: Vet and LittleRPC interoperability
+        if: matrix.os == 'ubuntu-24.04' && matrix.go == '1.25.x'
+        run: |
+          go vet ./...
+          cd integration/littlerpc
+          go vet ./...
+          go test -race -count=1 -timeout=2m ./... 2>&1 | tee ../../rpc.log
+      - name: Annotate test failures
+        if: failure()
+        run: |
+          for log in native.log race.log rpc.log; do
+            if [[ -f "$log" ]]; then
+              grep -E -m 15 -- '--- FAIL:|\.go:[0-9]+:|^panic:|^fatal error:|^WARNING: DATA RACE' "$log" |
+                while IFS= read -r line; do echo "::error title=$log::${line//%/%25}"; done || true
+            fi
+          done
