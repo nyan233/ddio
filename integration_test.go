@@ -120,6 +120,17 @@ func TestDialWithSessionAndMultiAddress(t *testing.T) {
 	}
 }
 
+// A single large nonblocking send can be accepted in full on Windows.
+// Use a small receive window and successive sends without reading instead.
+func slowPeer(t *testing.T, e *Engine) net.Conn {
+	t.Helper()
+	peer := connect(t, e)
+	if err := peer.(*net.TCPConn).SetReadBuffer(64 << 10); err != nil {
+		t.Fatal(err)
+	}
+	return peer
+}
+
 func TestBacklogAcrossCallbacks(t *testing.T) {
 	for _, backend := range []Backend{Auto, Poll} {
 		t.Run(fmt.Sprint("backend-", backend), func(t *testing.T) {
@@ -127,12 +138,15 @@ func TestBacklogAcrossCallbacks(t *testing.T) {
 			e := testEngine(t, EngineConfig{Backend: backend, Reactors: 1, MultiAddr: []string{"127.0.0.1:0"}, Handler: Handler{
 				OnOpen: func(c Conn) { opened <- c }, OnData: func(Conn, []byte) {},
 			}})
-			peer := connect(t, e)
+			peer := slowPeer(t, e)
 			c := receive(t, opened)
 			data := bytes.Repeat([]byte("01234567"), 1<<20)
 			want := append(append([]byte{}, data...), "suffix"...)
-			if n, err := c.Write(data); err != nil || n != len(data) {
-				t.Fatal(n, err)
+			const chunk = 64 << 10
+			for i := 0; i < len(data); i += chunk {
+				if n, err := c.Write(data[i : i+chunk]); err != nil || n != chunk {
+					t.Fatal(n, err)
+				}
 			}
 			if e.Stats().QueuedBytes == 0 {
 				t.Fatal("slow peer did not force a backlog")

@@ -73,11 +73,17 @@ func TestOverflowClosesOnlySlowPeer(t *testing.T) {
 	closed := make(chan error, 2)
 	e := testEngine(t, EngineConfig{MultiAddr: []string{"127.0.0.1:0"}, Reactors: 1, MaxWriteBufferSize: 1024,
 		Handler: Handler{OnOpen: func(c Conn) { opened <- c }, OnData: func(c Conn, p []byte) { c.Write(p) }, OnClose: func(c Conn, err error) { closed <- err }}})
-	connect(t, e)
+	slowPeer(t, e)
 	slow := receive(t, opened)
 	other := connect(t, e)
 	receive(t, opened)
-	if n, err := slow.Write(make([]byte, 8<<20)); n < 0 || n >= 8<<20 || !errors.Is(err, ErrWriteBufferFull) {
+	chunk := make([]byte, 64<<10)
+	var n int
+	var err error
+	for i := 0; i < 128 && err == nil; i++ {
+		n, err = slow.Write(chunk)
+	}
+	if n < 0 || n >= len(chunk) || !errors.Is(err, ErrWriteBufferFull) {
 		t.Fatal(n, err)
 	}
 	if err := receive(t, closed); !errors.Is(err, ErrWriteBufferFull) {

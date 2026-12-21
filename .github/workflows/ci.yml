@@ -58,7 +58,11 @@ jobs:
         run: |
           for log in native.log race.log rpc.log; do
             if [[ -f "$log" ]]; then
-              grep -E -m 15 -- '--- FAIL:|\.go:[0-9]+:|^panic:|^fatal error:|^WARNING: DATA RACE' "$log" |
+              grep -E -m 12 -- '--- FAIL:|\.go:[0-9]+: [^ ]|^panic:|^fatal error:|^WARNING: DATA RACE|^FAIL[[:space:]]' "$log" |
                 while IFS= read -r line; do echo "::error title=$log::${line//%/%25}"; done || true
+              if grep -q 'WARNING: DATA RACE' "$log"; then
+                details=$(grep -A 38 -m 1 'WARNING: DATA RACE' "$log" | tr '\n' '|')
+                echo "::error title=First race in $log::${details//%/%25}"
+              fi
             fi
           done
