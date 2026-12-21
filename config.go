@@ -20,6 +20,7 @@ type EngineConfig struct {
 	Backend            Backend
 	Reactors           int
 	Balance            Balanced
+	DisableKeepAlive   bool          // suppress TCP keepalive on accepted and dialed sockets, not Attach
 	ReadBufferSize     int           // one per reactor, OnData only
 	MaxWriteBufferSize int           // exclusive limit on unsent payload per connection
 	PoolSize           int           // maximum mapped data capacity in bytes

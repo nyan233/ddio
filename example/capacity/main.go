@@ -39,6 +39,7 @@ func main() {
 	}
 	e, err := ddio.NewEngine(ddio.EngineConfig{
 		MultiAddr: strings.Split(*listen, ","), Reactors: *reactors, Backend: ddio.Backend(*backend),
+		DisableKeepAlive: true,
 		Handler: ddio.Handler{OnData: func(c ddio.Conn, p []byte) {
 			if _, err := c.Write(p); err != nil {
 				log.Print(err)
@@ -94,8 +95,9 @@ func report(e *ddio.Engine) {
 
 func runClient(targets []string, total, active, rounds int, idle time.Duration) {
 	conns := make([]net.Conn, total)
+	dialer := net.Dialer{Timeout: 5 * time.Second, KeepAlive: -1}
 	for i := range conns {
-		c, err := net.DialTimeout("tcp", targets[i%len(targets)], 5*time.Second)
+		c, err := dialer.Dial("tcp", targets[i%len(targets)])
 		if err != nil {
 			log.Fatalf("dial %d: %v", i, err)
 		}

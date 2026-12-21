@@ -5,12 +5,21 @@ package ddio
 import (
 	"context"
 	"net"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-func listenTCP(addr string) (listener, error) {
-	l, err := net.Listen("tcp", addr)
+func (cfg *EngineConfig) keepAlive() time.Duration {
+	if cfg.DisableKeepAlive {
+		return -1
+	}
+	return 0
+}
+
+func (cfg *EngineConfig) listenTCP(addr string) (listener, error) {
+	lc := net.ListenConfig{KeepAlive: cfg.keepAlive()}
+	l, err := lc.Listen(context.Background(), "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
@@ -27,8 +36,8 @@ func (l *tcpListener) accept() (socket, error) {
 	return takeSocket(c)
 }
 
-func dialSocket(ctx context.Context, addr string) (socket, error) {
-	var d net.Dialer
+func (cfg *EngineConfig) dialSocket(ctx context.Context, addr string) (socket, error) {
+	d := net.Dialer{KeepAlive: cfg.keepAlive()}
 	c, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return socket{}, err

@@ -70,7 +70,7 @@ func (e *Engine) init() error {
 		if err != nil {
 			return err
 		}
-		l, err := listenTCP(a)
+		l, err := e.cfg.listenTCP(a)
 		if err != nil {
 			return err
 		}

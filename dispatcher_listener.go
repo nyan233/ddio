@@ -89,7 +89,7 @@ func (e *Engine) DialWithSession(ctx context.Context, address string, session an
 			cancel()
 		}
 	}()
-	s, err := dialSocket(ctx, addr)
+	s, err := e.cfg.dialSocket(ctx, addr)
 	if err != nil {
 		return nil, err
 	}

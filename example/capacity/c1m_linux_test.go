@@ -56,7 +56,9 @@ func TestC1M(t *testing.T) {
 		listen[i] = "127.0.0.1:0"
 	}
 	var closes, failures, echoed atomic.Int64
+	var draining atomic.Bool
 	e, err := ddio.NewEngine(ddio.EngineConfig{MultiAddr: listen, Reactors: 4, Backend: ddio.Epoll,
+		DisableKeepAlive: true,
 		Handler: ddio.Handler{OnData: func(c ddio.Conn, b []byte) {
 			n, err := c.Write(b)
 			if err != nil {
@@ -64,7 +66,11 @@ func TestC1M(t *testing.T) {
 				return
 			}
 			echoed.Add(int64(n))
-		}, OnClose: func(ddio.Conn, error) { closes.Add(1) }},
+		}, OnClose: func(c ddio.Conn, err error) {
+			if closes.Add(1) == 1 && !draining.Load() {
+				t.Logf("unexpected close id=%d cause=%v", c.ID(), err)
+			}
+		}},
 		OnError: func(err error) {
 			if failures.Add(1) == 1 {
 				t.Log(err)
@@ -79,7 +85,7 @@ func TestC1M(t *testing.T) {
 	for _, a := range e.Addrs() {
 		ports = append(ports, strconv.Itoa(a.(*net.TCPAddr).Port))
 	}
-	t.Logf("go=%s page=%d fd_limit=%d backend=%s reactors=4 ports=%d", runtime.Version(), os.Getpagesize(), lim.Cur, e.Backend(), p.ports)
+	t.Logf("go=%s page=%d fd_limit=%d backend=%s reactors=4 ports=%d keepalive=off", runtime.Version(), os.Getpagesize(), lim.Cur, e.Backend(), p.ports)
 
 	var peak int64
 	check := func(phase string, want int, verbose bool) {
@@ -194,6 +200,7 @@ func TestC1M(t *testing.T) {
 	}
 	time.Sleep(time.Second)
 	check("return-to-idle", p.total, true)
+	draining.Store(true)
 	advance()
 	for events.Scan() {
 		t.Log(events.Text())

@@ -60,7 +60,9 @@ func winTarget(a *net.TCPAddr) (int32, windows.Sockaddr) {
 	}
 	return windows.AF_INET6, v
 }
-func listenTCP(addr string) (listener, error) {
+
+// Native Winsock sockets start with SO_KEEPALIVE disabled.
+func (*EngineConfig) listenTCP(addr string) (listener, error) {
 	a, err := net.ResolveTCPAddr("tcp", addr)
 	if err != nil {
 		return nil, err
@@ -127,7 +129,7 @@ func connected(fd windows.Handle) (socket, error) {
 	_ = windows.SetsockoptInt(fd, windows.IPPROTO_TCP, windows.TCP_NODELAY, 1)
 	return socket{fd: int(fd), local: winAddr(local).AddrPort(), remote: winAddr(remote).AddrPort()}, nil
 }
-func dialSocket(ctx context.Context, addr string) (socket, error) {
+func (*EngineConfig) dialSocket(ctx context.Context, addr string) (socket, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return socket{}, err
