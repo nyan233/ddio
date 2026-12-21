@@ -114,31 +114,38 @@ func runClient(targets []string, total, active, rounds int, idle time.Duration) 
 		if round >= rounds {
 			offset = (round - rounds) * active % total
 		}
-		results := make(chan time.Duration, active)
-		for i := 0; i < active; i++ {
-			time.Sleep(time.Until(start.Add(time.Second * time.Duration(i) / time.Duration(active))))
-			go func(index int) {
-				c := conns[index]
-				var send, recv [64]byte
-				binary.BigEndian.PutUint64(send[:], uint64(index))
-				binary.BigEndian.PutUint64(send[8:], uint64(round))
-				t := time.Now()
-				c.SetDeadline(t.Add(5 * time.Second))
-				if _, err := c.Write(send[:]); err != nil {
-					log.Fatal(err)
-				}
-				if _, err := io.ReadFull(c, recv[:]); err != nil || !bytes.Equal(send[:], recv[:]) {
-					log.Fatalf("echo at %d: %v", index, err)
-				}
-				results <- time.Since(t)
-			}(offset + i)
-		}
-		lat := make([]time.Duration, active)
-		for i := range lat {
-			lat[i] = <-results
-		}
-		sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
-		fmt.Printf("round=%d offset=%d ok=%d p99=%s elapsed=%s\n", round, offset, active, lat[(active*99-1)/100], time.Since(start))
+		p99 := echoRound(conns[offset:offset+active], offset, round)
+		fmt.Printf("round=%d offset=%d ok=%d p99=%s elapsed=%s\n", round, offset, active, p99, time.Since(start))
 		time.Sleep(time.Until(start.Add(time.Second)))
 	}
+}
+
+// echoRound staggers one checked 64-byte request per active socket over a second.
+func echoRound(conns []net.Conn, offset, round int) time.Duration {
+	start := time.Now()
+	results := make(chan time.Duration, len(conns))
+	for i := 0; i < len(conns); i++ {
+		time.Sleep(time.Until(start.Add(time.Second * time.Duration(i) / time.Duration(len(conns)))))
+		go func(i, index int) {
+			c := conns[i]
+			var send, recv [64]byte
+			binary.BigEndian.PutUint64(send[:], uint64(index))
+			binary.BigEndian.PutUint64(send[8:], uint64(round))
+			t := time.Now()
+			c.SetDeadline(t.Add(5 * time.Second))
+			if _, err := c.Write(send[:]); err != nil {
+				log.Fatal(err)
+			}
+			if _, err := io.ReadFull(c, recv[:]); err != nil || !bytes.Equal(send[:], recv[:]) {
+				log.Fatalf("echo at %d: %v", index, err)
+			}
+			results <- time.Since(t)
+		}(i, offset+i)
+	}
+	lat := make([]time.Duration, len(conns))
+	for i := range lat {
+		lat[i] = <-results
+	}
+	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
+	return lat[(len(conns)*99-1)/100]
 }
