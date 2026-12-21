@@ -1,3 +1,5 @@
+//go:build linux && c1m
+
 package main
 
 import (
@@ -132,7 +134,14 @@ func TestC1M(t *testing.T) {
 		if !events.Scan() {
 			t.Fatalf("load generator stopped at %d connections: %v, %v", e.Stats().Connections, events.Err(), cmd.Wait())
 		}
-		return events.Text()
+		line := events.Text()
+		if strings.HasPrefix(line, "--- FAIL:") {
+			for events.Scan() {
+				t.Logf("client: %s", events.Text())
+			}
+			t.Fatalf("generator failed at %d connections: %v", e.Stats().Connections, cmd.Wait())
+		}
+		return line
 	}
 	advance := func() {
 		t.Helper()

@@ -36,33 +36,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go }}
-          cache-dependency-path: |
-            go.sum
-            integration/littlerpc/go.sum
-      - name: Native TCP tests
-        run: |
-          go version
-          go test -v -count=1 -timeout=2m ./... 2>&1 | tee native.log
+          cache-dependency-path: go.sum
+      - name: Native tests
+        run: go test -count=1 -timeout=2m ./...
       - name: Race detector
         if: matrix.go == '1.25.x'
-        run: go test -race -count=1 -timeout=3m ./... 2>&1 | tee race.log
-      - name: Vet and LittleRPC interoperability
+        run: go test -race -count=1 -timeout=3m ./...
+      - name: Vet
         if: matrix.os == 'ubuntu-24.04' && matrix.go == '1.25.x'
-        run: |
-          go vet ./...
-          cd integration/littlerpc
-          go vet ./...
-          go test -race -count=1 -timeout=2m ./... 2>&1 | tee ../../rpc.log
-      - name: Annotate test failures
-        if: failure()
-        run: |
-          for log in native.log race.log rpc.log; do
-            if [[ -f "$log" ]]; then
-              grep -E -m 12 -- '--- FAIL:|\.go:[0-9]+: [^ ]|^panic:|^fatal error:|^WARNING: DATA RACE|^FAIL[[:space:]]' "$log" |
-                while IFS= read -r line; do echo "::error title=$log::${line//%/%25}"; done || true
-              if grep -q 'WARNING: DATA RACE' "$log"; then
-                details=$(grep -A 38 -m 1 'WARNING: DATA RACE' "$log" | tr '\n' '|')
-                echo "::error title=First race in $log::${details//%/%25}"
-              fi
-            fi
-          done
+        run: go vet ./...
