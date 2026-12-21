@@ -1,0 +1,44 @@
+//go:build unix
+
+package ddio
+
+import (
+	"context"
+	"net"
+
+	"golang.org/x/sys/unix"
+)
+
+// Attach takes ownership of conn, including on failure. Only externally
+// supplied connections need a duplicate: Go owns and closes the original fd.
+func (e *Engine) Attach(ctx context.Context, conn *net.TCPConn, session any) (Conn, error) {
+	s, err := detachSocket(conn)
+	if err != nil {
+		return nil, err
+	}
+	return e.attach(ctx, s, session)
+}
+
+func detachSocket(conn *net.TCPConn) (socket, error) {
+	defer conn.Close()
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return socket{}, err
+	}
+	var fd int
+	var dupErr error
+	err = raw.Control(func(old uintptr) {
+		fd, dupErr = unix.FcntlInt(old, unix.F_DUPFD_CLOEXEC, 0)
+	})
+	if err != nil {
+		return socket{}, err
+	}
+	if dupErr != nil {
+		return socket{}, dupErr
+	}
+	if err = unix.SetNonblock(fd, true); err != nil {
+		unix.Close(fd)
+		return socket{}, err
+	}
+	return socket{fd: fd, local: conn.LocalAddr().(*net.TCPAddr).AddrPort(), remote: conn.RemoteAddr().(*net.TCPAddr).AddrPort()}, nil
+}

@@ -3,14 +3,17 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nyan233/ddio"
+	sock "github.com/nyan233/ddio/internal/conn_handler"
 	"golang.org/x/sys/unix"
 )
 
@@ -61,36 +64,24 @@ func procBytes(t *testing.T, file, key string) int64 {
 }
 
 func newLoadDialer() (func(string) (echoConn, error), int) {
-	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: -1}
 	host := os.Getenv("DDIO_WINDOWS_HOST")
 	if host == "" {
+		d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: -1}
 		return func(port string) (echoConn, error) { return d.Dial("tcp4", "127.0.0.1:"+port) }, 1
 	}
-	// Keep the standard dial timeout, then release Go's netpoll descriptor.
-	// A million idle net.TCPConn objects would compete with the Windows host.
+	// Keep just the connected fd for each idle WSL client.
 	return func(port string) (echoConn, error) {
-		if !net.ParseIP(host).To4().IsPrivate() {
+		addr, err := netip.ParseAddrPort(net.JoinHostPort(host, port))
+		if err != nil || !addr.Addr().Is4() || !addr.Addr().IsPrivate() {
 			return nil, fmt.Errorf("invalid WSL host %q", host)
 		}
-		conn, err := d.Dial("tcp4", net.JoinHostPort(host, port))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		fd, err := sock.DialTCP(ctx, unix.AF_INET, &unix.SockaddrInet4{Addr: addr.Addr().As4(), Port: int(addr.Port())})
 		if err != nil {
 			return nil, err
 		}
-		defer conn.Close()
-		raw, err := conn.(*net.TCPConn).SyscallConn()
-		if err != nil {
-			return nil, err
-		}
-		var fd int
-		var dupErr error
-		if err := raw.Control(func(s uintptr) {
-			fd, dupErr = unix.FcntlInt(s, unix.F_DUPFD_CLOEXEC, 0)
-		}); err != nil {
-			return nil, err
-		}
-		if dupErr != nil {
-			return nil, dupErr
-		}
+		_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
 		if err = unix.SetNonblock(fd, false); err != nil {
 			unix.Close(fd)
 			return nil, err
