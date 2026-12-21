@@ -58,6 +58,8 @@ go test -race ./...
 go test -run '^$' -bench BenchmarkPoolFIFO -benchmem .
 ```
 
+[GitHub Actions](.github/workflows/ci.yml) 在 Linux、macOS 和 Windows 上运行根模块的原生测试和竞态检测，另在 Linux 验证 Go 1.19 兼容性并用 Go 1.25 运行 `go vet`。[TCP C1M 容量测试](example/capacity/README.md) 仅在本地按需运行。
+
 [LittleRPC 适配模块](integration/littlerpc/README.md) 单独管理依赖与测试。使用 `ddio_tcp` 可以分别切换客户端或服务端。
 
 ## Thanks
