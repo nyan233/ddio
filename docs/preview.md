@@ -6,7 +6,7 @@
 
 | 模块 | 首版行为 |
 | --- | --- |
-| [Engine](../engine.go) 和 [Reactor](../dispatcher_connection.go) | 默认取 `GOMAXPROCS`，最多 64 个 Reactor，可显式指定。多个地址共享这一组循环，每个地址一个接入循环。兼容旧地址里的 `level` 语法，权重不再影响循环数量 |
+| [Engine](../engine.go) 和 [Reactor](../dispatcher_connection.go) | Reactor 数量默认取创建 Engine 时的 `runtime.GOMAXPROCS(0)`，可通过 `EngineConfig.Reactors` 显式指定。多个地址共享这一组循环，每个地址一个接入循环。兼容旧地址里的 `level` 语法，权重不再影响循环数量 |
 | [TCPConn](../conn_tcp.go) 和 [定时器](../timer_heap.go) | 连接具有稳定 ID，地址按值保存。每个设置了截止时间的连接最多占用一个堆节点，任一截止时间到期即关闭。零时间取消 |
 | [写入](../write.go) | 最多 4 次预写，旧数据优先，最多 16 个向量。异步发送每轮最多 256 KiB。单连接默认积压上限 16 MiB，达到即关闭。读回调可以在任意一次短读后返回 |
 | [内存池](../pool.go) | 默认全局上限 256 MiB，按整组向下取整。4 KiB 块，每组 64 块。每个 Reactor 最多留一组完全空闲的热备。全局池到达上限时可借走其他 Reactor 的空闲组 |

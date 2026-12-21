@@ -22,7 +22,7 @@ type EngineConfig struct {
 	MultiAddr          []string
 	Handler            Handler
 	Backend            Backend
-	Reactors           int
+	Reactors           int           // zero uses runtime.GOMAXPROCS(0) at engine creation
 	Balance            Balanced      // nil selects round-robin by connection ID
 	DisableKeepAlive   bool          // suppress TCP keepalive on accepted and dialed sockets, not Attach
 	ReadBufferSize     int           // one per reactor, OnData only
@@ -38,9 +38,6 @@ func (cfg *EngineConfig) defaults() error {
 	}
 	if cfg.Reactors == 0 {
 		cfg.Reactors = runtime.GOMAXPROCS(0)
-		if cfg.Reactors > 64 {
-			cfg.Reactors = 64
-		}
 	}
 	if cfg.ReadBufferSize == 0 {
 		cfg.ReadBufferSize = 16 << 10

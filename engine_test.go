@@ -4,9 +4,26 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 )
+
+func TestReactorCountDefaultsToGOMAXPROCS(t *testing.T) {
+	const procs = 96
+	previous := runtime.GOMAXPROCS(procs)
+	defer runtime.GOMAXPROCS(previous)
+
+	for _, tc := range []struct{ configured, want int }{{0, procs}, {3, 3}} {
+		cfg := EngineConfig{Reactors: tc.configured, Handler: Handler{OnRead: func(Conn) {}}}
+		if err := cfg.defaults(); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Reactors != tc.want {
+			t.Errorf("Reactors = %d resolved to %d, want %d", tc.configured, cfg.Reactors, tc.want)
+		}
+	}
+}
 
 func TestAsyncReply(t *testing.T) {
 	opened := make(chan Conn, 2)
