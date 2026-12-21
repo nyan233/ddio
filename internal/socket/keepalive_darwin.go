@@ -1,4 +1,4 @@
-package ddio
+package socket
 
 import "golang.org/x/sys/unix"
 

@@ -1,5 +1,3 @@
-//go:build unix
-
 package ddio
 
 import (
@@ -8,7 +6,7 @@ import (
 	"net/netip"
 	"time"
 
-	sock "github.com/nyan233/ddio/internal/conn_handler"
+	sock "github.com/nyan233/ddio/internal/socket"
 )
 
 func (cfg *EngineConfig) dialSocket(ctx context.Context, addr string) (socket, error) {
@@ -59,15 +57,11 @@ func (cfg *EngineConfig) dialSocket(ctx context.Context, addr string) (socket, e
 }
 
 func (cfg *EngineConfig) dialTCP(ctx context.Context, target netip.AddrPort) (socket, error) {
-	family, sa, err := unixTarget(target)
-	if err == nil {
-		var fd int
-		fd, err = sock.DialTCP(ctx, family, sa)
-		if err == nil {
-			return cfg.connected(fd, nil)
-		}
+	fd, err := sock.DialTCP(ctx, target)
+	if err != nil {
+		return socket{}, &net.OpError{Op: "dial", Net: "tcp", Addr: net.TCPAddrFromAddrPort(target), Err: err}
 	}
-	return socket{}, &net.OpError{Op: "dial", Net: "tcp", Addr: net.TCPAddrFromAddrPort(target), Err: err}
+	return cfg.connected(fd, nil)
 }
 
 func (cfg *EngineConfig) dialList(ctx context.Context, targets []netip.AddrPort) (socket, error) {

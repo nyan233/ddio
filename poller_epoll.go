@@ -15,10 +15,9 @@ type epoll struct {
 	events [batchSize]unix.EpollEvent
 }
 
-func nativePoller(cfg EngineConfig) (poller, error) {
-	if cfg.Backend != Auto && cfg.Backend != Epoll {
-		return nil, ErrBackendUnavailable
-	}
+const nativeBackend = Epoll
+
+func nativePoller() (poller, error) {
 	fd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
 	if errors.Is(err, unix.ENOSYS) {
 		return nil, ErrBackendUnavailable
@@ -38,7 +37,7 @@ func nativePoller(cfg EngineConfig) (poller, error) {
 	}
 	return p, nil
 }
-func (*epoll) name() Backend                 { return Epoll }
+func (*epoll) name() Backend                 { return nativeBackend }
 func (p *epoll) close()                      { unix.Close(p.fd); p.waker.close() }
 func (p *epoll) add(fd int, id uint64) error { return p.control(unix.EPOLL_CTL_ADD, fd, id, false) }
 func (p *epoll) setWrite(c *TCPConn, on bool) error {
@@ -61,4 +60,13 @@ func (p *epoll) wait(dst []event, d time.Duration) (int, error) {
 		out++
 	}
 	return out, nil
+}
+
+// Pack the registration ID into the 64-bit data union, never a Go pointer.
+func (p *epoll) control(op, fd int, id uint64, on bool) error {
+	ev := unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP, Fd: int32(id), Pad: int32(id >> 32)}
+	if on {
+		ev.Events |= unix.EPOLLOUT
+	}
+	return unix.EpollCtl(p.fd, op, fd, &ev)
 }

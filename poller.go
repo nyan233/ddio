@@ -3,19 +3,25 @@ package ddio
 import (
 	"errors"
 	"fmt"
+	"syscall"
 	"time"
+
+	sock "github.com/nyan233/ddio/internal/socket"
 )
 
-func openPoller(cfg EngineConfig) (poller, error) {
-	if cfg.Backend == Poll {
+func openPoller(backend Backend) (poller, error) {
+	if backend == Poll {
 		return newPoll()
 	}
-	p, err := nativePoller(cfg)
-	if cfg.Backend == Auto && errors.Is(err, ErrBackendUnavailable) {
+	if backend != Auto && backend != nativeBackend {
+		return nil, fmt.Errorf("ddio: backend %q: %w", backend, ErrBackendUnavailable)
+	}
+	p, err := nativePoller()
+	if backend == Auto && errors.Is(err, ErrBackendUnavailable) {
 		return newPoll()
 	}
 	if err != nil {
-		return nil, fmt.Errorf("ddio: backend %q: %w", cfg.Backend, err)
+		return nil, fmt.Errorf("ddio: backend %q: %w", backend, err)
 	}
 	return p, nil
 }
@@ -23,7 +29,7 @@ func openPoller(cfg EngineConfig) (poller, error) {
 // Poll uses parallel arrays. Index zero always belongs to the wake socket.
 type pollSet struct {
 	waker
-	fds    []pollFD
+	fds    []sock.PollFD
 	ids    []uint64
 	slots  map[int]int
 	cursor int
@@ -42,7 +48,7 @@ func newPoll() (poller, error) {
 func (*pollSet) name() Backend { return Poll }
 func (p *pollSet) add(fd int, id uint64) error {
 	p.slots[fd] = len(p.fds)
-	p.fds = append(p.fds, makePollFD(fd))
+	p.fds = append(p.fds, sock.NewPollFD(fd, sock.PollRead))
 	p.ids = append(p.ids, id)
 	return nil
 }
@@ -51,9 +57,9 @@ func (p *pollSet) setWrite(c *TCPConn, on bool) error {
 	if !ok || p.ids[i] != c.id {
 		return ErrConnClosed
 	}
-	p.fds[i].Events = pollRead
+	p.fds[i].Events = sock.PollRead
 	if on {
-		p.fds[i].Events |= pollWrite
+		p.fds[i].Events |= sock.PollWrite
 	}
 	return nil
 }
@@ -69,7 +75,7 @@ func (p *pollSet) remove(fd int) {
 	p.fds, p.ids = p.fds[:last], p.ids[:last]
 }
 func (p *pollSet) wait(dst []event, d time.Duration) (int, error) {
-	n, err := pollWait(p.fds, timeoutMillis(d))
+	n, err := sock.Poll(p.fds, timeoutMillis(d))
 	if err != nil || n == 0 {
 		return 0, err
 	}
@@ -89,8 +95,36 @@ func (p *pollSet) wait(dst []event, d time.Duration) (int, error) {
 			p.drain()
 			continue
 		}
-		dst[out] = event{id: p.ids[i], read: flags&(pollRead|pollBroken) != 0, write: flags&pollWrite != 0}
+		dst[out] = event{id: p.ids[i], read: flags&(sock.PollRead|sock.PollBroken) != 0, write: flags&sock.PollWrite != 0}
 		out++
 	}
 	return out, nil
+}
+
+type waker struct{ reader, writer int }
+
+func (w waker) close() { sock.Close(w.reader); sock.Close(w.writer) }
+func (w waker) wake() error {
+	for {
+		_, err := sock.Write(w.writer, []byte{1})
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if sock.WouldBlock(err) {
+			return nil
+		}
+		return err
+	}
+}
+func (w waker) drain() {
+	var b [256]byte
+	for {
+		n, err := sock.Read(w.reader, b[:])
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if n < len(b) || err != nil {
+			return
+		}
+	}
 }

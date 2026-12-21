@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	sock "github.com/nyan233/ddio/internal/socket"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,7 +31,7 @@ func TestPendingDialDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := unixAddr(sa).String()
+	addr := sock.AddrPort(sa).String()
 	first, err := net.DialTimeout("tcp", addr, time.Second)
 	if err != nil {
 		t.Fatal(err)

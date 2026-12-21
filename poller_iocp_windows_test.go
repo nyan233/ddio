@@ -46,3 +46,27 @@ func TestWindowsDeferredRead(t *testing.T) {
 		t.Fatalf("read %q, want '!'", b)
 	}
 }
+
+// Finishing the last send and refilling the queue can happen before the
+// next reactor pass. The refill must be able to request a new send.
+func TestIOCPDrainThenRefill(t *testing.T) {
+	c, k, e := scriptedConn(t, 128)
+	k.steps = []int{-1}
+	if _, err := c.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	c.setWatching(true)
+	c.inFlight = true
+	p := &iocp{}
+	p.completeWrite(c, len("first"), nil)
+	if c.inFlight || c.watching || c.pending != 0 || e.Stats().WriteInterestChanges != 2 {
+		t.Fatalf("completion did not disarm write: %+v", e.Stats())
+	}
+	k.steps = []int{-1}
+	if _, err := c.Write([]byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	if c.pending != len("second") || c.watching || c.inFlight {
+		t.Fatal("refilled queue cannot start a new send")
+	}
+}

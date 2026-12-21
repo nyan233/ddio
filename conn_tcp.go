@@ -7,7 +7,7 @@ import (
 	"sync"
 	"syscall"
 
-	sock "github.com/nyan233/ddio/internal/conn_handler"
+	sock "github.com/nyan233/ddio/internal/socket"
 )
 
 // TCPConn remains valid through OnClose. The mutex guards descriptor lifetime,
@@ -60,8 +60,6 @@ func (c *TCPConn) terminate(err error) { c.mu.Lock(); c.failLocked(err); c.mu.Un
 // Close rejects new I/O immediately. The reactor drops queued bytes.
 func (c *TCPConn) Close() error { c.terminate(nil); return nil }
 
-func wouldBlock(err error) bool { return sock.WouldBlock(err) }
-
 // Read makes one nonblocking read. A temporary lack of data returns EAGAIN.
 func (c *TCPConn) Read(p []byte) (int, error) {
 	c.mu.Lock()
@@ -79,7 +77,7 @@ func (c *TCPConn) Read(p []byte) (int, error) {
 	if err == nil && n == 0 {
 		err = io.EOF
 	}
-	if err != nil && !wouldBlock(err) && !errors.Is(err, syscall.EINTR) {
+	if err != nil && !sock.WouldBlock(err) && !errors.Is(err, syscall.EINTR) {
 		c.failLocked(err)
 	}
 	return n, err

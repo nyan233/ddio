@@ -1,42 +1,44 @@
-//go:build unix
-
-package conn_handler
+package socket
 
 import (
 	"context"
+	"net/netip"
+	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // DialTCP transfers the original nonblocking socket to the caller on success.
-func DialTCP(ctx context.Context, family int, remote unix.Sockaddr) (int, error) {
+func DialTCP(ctx context.Context, target netip.AddrPort) (int, error) {
 	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
+	family, remote, err := Target(target)
+	if err != nil {
 		return -1, err
 	}
 	fd, err := TCPSocket(family)
 	if err != nil {
 		return -1, err
 	}
-	err = unix.Connect(fd, remote)
-	switch err {
-	case unix.EINPROGRESS, unix.EALREADY, unix.EINTR:
+	err = connect(fd, remote)
+	switch {
+	case connecting(err):
 		err = waitConnect(ctx, fd)
-	case unix.EISCONN:
+	case err == connected:
 		err = nil
 	}
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err != nil {
-		unix.Close(fd)
+		Close(fd)
 		return -1, err
 	}
 	return fd, nil
 }
 
 func waitConnect(ctx context.Context, fd int) error {
-	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+	fds := []PollFD{NewPollFD(fd, PollWrite)}
 	deadline, timed := ctx.Deadline()
 	for ctx.Err() == nil {
 		// Bound cancellation latency even without a deadline. The dialer
@@ -51,23 +53,21 @@ func waitConnect(ctx context.Context, fd int) error {
 				ms = int((d + time.Millisecond - 1) / time.Millisecond)
 			}
 		}
-		n, err := unix.Poll(fds, ms)
-		if err == unix.EINTR || (err == nil && n == 0) {
+		n, err := Poll(fds, ms)
+		if err == interrupted || (err == nil && n == 0) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		code, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
+		code, err := connectError(fd)
 		if err != nil {
 			return err
 		}
-		switch err := unix.Errno(code); err {
-		case unix.EINPROGRESS, unix.EALREADY, unix.EINTR:
-			continue
-		case 0, unix.EISCONN:
+		if code == 0 || syscall.Errno(code) == connected {
 			return nil
-		default:
+		}
+		if err := syscall.Errno(code); !connecting(err) {
 			return err
 		}
 	}

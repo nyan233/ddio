@@ -53,6 +53,11 @@ func main() {
 - 同一条连接的回调串行执行。耗时业务移交给工作线程。回调内可调用 `Conn.Close` 或 `Engine.Stop`，在循环外使用 `Engine.Wait` 或 `Engine.Close` 等待退出。
 - 通过 `Engine.Stats()` 查看连接数、排队字节、直写次数、映射容量等。使用 `Engine.Trim()` 回收整组空闲页。
 
+## 从旧版迁移
+
+- 默认轮询时将 `EngineConfig.Balance` 留空。`RoundBalanced` 和 `Balanced.Name()` 已移除，自定义均衡器只需实现 `Target(reactors, fd int) int`。
+- 旧的 `ddio/container` 包、`MemoryPool`、`NewBufferPool` 和常量 `DEFAULT_BLOCK`、`DEFAULT_POOL_SIZE` 已移除。引擎自行管理写队列，通过 `EngineConfig.PoolSize` 限制容量。应用独立使用的缓冲区需自行管理。
+
 ## 测试与接入
 
 ```sh

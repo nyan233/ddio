@@ -6,6 +6,11 @@ import (
 	"sync"
 )
 
+const (
+	blockSize = 4096
+	spanSize  = 64 * blockSize
+)
+
 // All Go pointers stay outside the mapping. A segment owns an entire run
 // until the last byte is consumed, even if the first blocks are already sent.
 type segment struct {
@@ -76,7 +81,7 @@ func (p *localPool) take(size int) *segment {
 	if want := (size-1)/blockSize + 1; n > want {
 		n = want
 	}
-	blocks := mask(n) << first
+	blocks := ((uint64(1) << n) - 1) << first
 	s.free &^= blocks
 	if s.free == 0 {
 		p.remove(s)

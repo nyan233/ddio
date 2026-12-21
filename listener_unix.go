@@ -6,10 +6,9 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"strconv"
 	"syscall"
 
-	sock "github.com/nyan233/ddio/internal/conn_handler"
+	sock "github.com/nyan233/ddio/internal/socket"
 	"golang.org/x/sys/unix"
 )
 
@@ -22,10 +21,9 @@ type tcpListener struct {
 	cfg  *EngineConfig
 }
 
-func (l *tcpListener) Addr() net.Addr { return net.TCPAddrFromAddrPort(l.addr) }
-func (l *tcpListener) Close() error   { return l.file.Close() }
+func (l *tcpListener) Close() error { return l.file.Close() }
 
-func (cfg *EngineConfig) listenTCP(addr string) (listener, error) {
+func (cfg *EngineConfig) listenTCP(addr string) (*tcpListener, error) {
 	a, err := net.ResolveTCPAddr("tcp", addr)
 	if err != nil {
 		return nil, &net.OpError{Op: "listen", Net: "tcp", Err: err}
@@ -49,7 +47,7 @@ func (cfg *EngineConfig) listenTCP(addr string) (listener, error) {
 }
 
 func (cfg *EngineConfig) bindTCP(target netip.AddrPort) (*tcpListener, error) {
-	family, sa, err := unixTarget(target)
+	family, sa, err := sock.Target(target)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +80,7 @@ func (cfg *EngineConfig) bindTCP(target netip.AddrPort) (*tcpListener, error) {
 		file.Close()
 		return nil, err
 	}
-	return &tcpListener{file: file, raw: raw, addr: unixAddr(sa), cfg: cfg}, nil
+	return &tcpListener{file: file, raw: raw, addr: sock.AddrPort(sa), cfg: cfg}, nil
 }
 
 func (l *tcpListener) accept() (socket, error) {
@@ -93,7 +91,7 @@ func (l *tcpListener) accept() (socket, error) {
 		for {
 			fd, peer, err = sock.Accept(int(listener))
 			if err != unix.EINTR && err != unix.ECONNABORTED {
-				return err == nil || !wouldBlock(err)
+				return err == nil || !sock.WouldBlock(err)
 			}
 		}
 	}); waitErr != nil {
@@ -103,57 +101,4 @@ func (l *tcpListener) accept() (socket, error) {
 		return socket{}, &net.OpError{Op: "accept", Net: "tcp", Addr: l.Addr(), Err: err}
 	}
 	return l.cfg.connected(fd, peer)
-}
-
-func (cfg *EngineConfig) connected(fd int, peer unix.Sockaddr) (socket, error) {
-	local, err := unix.Getsockname(fd)
-	if err == nil && peer == nil {
-		peer, err = unix.Getpeername(fd)
-	}
-	if err != nil {
-		unix.Close(fd)
-		return socket{}, err
-	}
-	_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
-	if !cfg.DisableKeepAlive {
-		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1)
-		setKeepAlivePeriod(fd)
-	}
-	return socket{fd: fd, local: unixAddr(local), remote: unixAddr(peer)}, nil
-}
-
-func unixTarget(a netip.AddrPort) (int, unix.Sockaddr, error) {
-	ip := a.Addr().Unmap()
-	if ip.Is4() {
-		return unix.AF_INET, &unix.SockaddrInet4{Port: int(a.Port()), Addr: ip.As4()}, nil
-	}
-	sa := &unix.SockaddrInet6{Port: int(a.Port()), Addr: ip.As16()}
-	if zone := ip.Zone(); zone != "" {
-		n, err := strconv.ParseUint(zone, 10, 32)
-		if err != nil {
-			iface, err := net.InterfaceByName(zone)
-			if err != nil {
-				return 0, nil, err
-			}
-			n = uint64(iface.Index)
-		}
-		sa.ZoneId = uint32(n)
-	}
-	return unix.AF_INET6, sa, nil
-}
-
-func unixAddr(sa unix.Sockaddr) netip.AddrPort {
-	if v, ok := sa.(*unix.SockaddrInet4); ok {
-		return netip.AddrPortFrom(netip.AddrFrom4(v.Addr), uint16(v.Port))
-	}
-	v := sa.(*unix.SockaddrInet6)
-	ip := netip.AddrFrom16(v.Addr).Unmap()
-	if v.ZoneId != 0 {
-		zone := strconv.Itoa(int(v.ZoneId))
-		if iface, err := net.InterfaceByIndex(int(v.ZoneId)); err == nil {
-			zone = iface.Name
-		}
-		ip = ip.WithZone(zone)
-	}
-	return netip.AddrPortFrom(ip, uint16(v.Port))
 }

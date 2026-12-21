@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/nyan233/ddio"
-	sock "github.com/nyan233/ddio/internal/conn_handler"
+	sock "github.com/nyan233/ddio/internal/socket"
 )
 
 const maxRSS = 1_000_000_000

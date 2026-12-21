@@ -23,6 +23,5 @@ type Conn interface {
 
 // Balanced selects a reactor once per connection. Target is serialized by Engine.
 type Balanced interface {
-	Name() string
 	Target(reactors, fd int) int
 }

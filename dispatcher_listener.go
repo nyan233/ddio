@@ -7,21 +7,28 @@ import (
 	"net/netip"
 	"time"
 
-	sock "github.com/nyan233/ddio/internal/conn_handler"
+	sock "github.com/nyan233/ddio/internal/socket"
 )
 
-type listener interface {
-	accept() (socket, error)
-	Addr() net.Addr
-	Close() error
-}
+func (l *tcpListener) Addr() net.Addr { return net.TCPAddrFromAddrPort(l.addr) }
 
 type socket struct {
 	fd            int
 	local, remote netip.AddrPort
 }
 
-func (e *Engine) acceptLoop(l listener) {
+// Both Accept and Dial hand ownership of the original socket to the reactor.
+func (cfg *EngineConfig) connected(fd int, peer sock.Addr) (socket, error) {
+	local, remote, err := sock.Endpoints(fd, peer)
+	if err != nil {
+		sock.Close(fd)
+		return socket{}, err
+	}
+	sock.ConfigureTCP(fd, cfg.DisableKeepAlive)
+	return socket{fd: fd, local: local, remote: remote}, nil
+}
+
+func (e *Engine) acceptLoop(l *tcpListener) {
 	defer e.workers.Done()
 	for {
 		s, err := l.accept()
@@ -49,15 +56,19 @@ func (e *Engine) acceptLoop(l listener) {
 }
 
 func (e *Engine) register(s socket, session any, ready chan error) (*TCPConn, error) {
-	e.balanceMu.Lock()
-	target := e.cfg.Balance.Target(len(e.loops), s.fd)
-	e.balanceMu.Unlock()
-	if target < 0 || target >= len(e.loops) {
-		sock.Close(s.fd)
-		return nil, ErrInvalidTarget
+	id := e.next.Add(1)
+	target := int((id - 1) % uint64(len(e.loops)))
+	if b := e.cfg.Balance; b != nil {
+		e.balanceMu.Lock()
+		target = b.Target(len(e.loops), s.fd)
+		e.balanceMu.Unlock()
+		if target < 0 || target >= len(e.loops) {
+			sock.Close(s.fd)
+			return nil, ErrInvalidTarget
+		}
 	}
 	r := e.loops[target]
-	c := &TCPConn{socket: s, r: r, id: e.next.Add(1), session: session, ready: ready, dirty: true}
+	c := &TCPConn{socket: s, r: r, id: id, session: session, ready: ready, dirty: true}
 	if !r.enqueue(c) {
 		sock.Close(s.fd)
 		return nil, ErrEngineClosed

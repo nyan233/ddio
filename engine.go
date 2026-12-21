@@ -15,7 +15,7 @@ type Engine struct {
 	cancel    context.CancelFunc
 	pool      *globalPool
 	loops     []*reactor
-	listeners []listener
+	listeners []*tcpListener
 	next      atomic.Uint64
 	balanceMu sync.Mutex
 	workers   sync.WaitGroup
@@ -55,7 +55,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 
 func (e *Engine) init() error {
 	for i := 0; i < e.cfg.Reactors; i++ {
-		p, err := openPoller(e.cfg)
+		p, err := openPoller(e.cfg.Backend)
 		if err != nil {
 			return err
 		}

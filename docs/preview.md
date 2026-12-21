@@ -10,9 +10,9 @@
 | [TCPConn](../conn_tcp.go) 和 [定时器](../timer_heap.go) | 连接具有稳定 ID，地址按值保存。每个设置了截止时间的连接最多占用一个堆节点，任一截止时间到期即关闭。零时间取消 |
 | [写入](../write.go) | 最多 4 次预写，旧数据优先，最多 16 个向量。异步发送每轮最多 256 KiB。单连接默认积压上限 16 MiB，达到即关闭。读回调可以在任意一次短读后返回 |
 | [内存池](../pool.go) | 默认全局上限 256 MiB，按整组向下取整。4 KiB 块，每组 64 块。每个 Reactor 最多留一组完全空闲的热备。全局池到达上限时可借走其他 Reactor 的空闲组 |
-| [配置](../config.go) 和 [统计](../context.go) | `OnData` 每个 Reactor 共享 16 KiB。默认每 30 秒回收完全空闲的组，负间隔停用定时回收。回收计数是成功提交的字节累计值，实际驻留量由操作系统统计 |
+| [配置](../config.go) 和 [统计](../stats.go) | `OnData` 每个 Reactor 共享 16 KiB。默认每 30 秒回收完全空闲的组，负间隔停用定时回收。回收计数是成功提交的字节累计值，实际驻留量由操作系统统计 |
 
-Unix 通过匿名映射提供写队列的数据区，Windows 使用 VirtualAlloc。首版只回收完全空闲的组。旧的独立 `NewBufferPool` 保留 Go 堆上的固定容量 API，修正了块重叠和归还问题，发送队列走新的两级池。
+Unix 通过匿名映射提供写队列的数据区，Windows 使用 VirtualAlloc。首版只回收完全空闲的组。[回归测试](../pool_test.go) 直接验证写队列内存池的块隔离、首块复用、整组回收与跨 Reactor 调剂。
 
 旧版的 `NewEngine(listener, config)`、`WriteBytes`、`TakeReadBytes` 和裸 Poller 等接口发生了不兼容变更。迁移时参考 [README](../Readme.md) 和[接入说明](refactor.md#7-旧接口迁移与-littlerpc-接入)。
 
@@ -127,7 +127,7 @@ go run ./example/capacity -connect 127.0.0.1:19001,127.0.0.1:19002 -connections 
 
 ## 内存池微基准
 
-Apple M1 Pro，单线程 FIFO，4 KiB 块，预填 87.5%，每个用例 150 ms 自动校准，5 轮取中位数。固定容量池在 1,024 和 8,192 块下分别为 28.63 和 28.85 ns/op，均为 0 allocs/op。该结果只反映独立池的单块借还，不包含 mmap、拷贝和网络。
+[BenchmarkPoolFIFO](../pool_test.go) 使用引擎写队列的两级池。Windows 11 amd64，Intel Core i7-14700KF，Go 1.22.0。单个 goroutine 以 FIFO 顺序借还 4 KiB 块，预填 87.5%，每个用例 150 ms 自动校准，5 轮取中位数。上限为 1,024 和 8,192 块时分别为 35.95 和 35.12 ns/op，均为 0 B/op、0 allocs/op。结果只反映该负载下的块借还开销，不含消息拷贝和网络收发。
 
 ```sh
 go test -run '^$' -bench BenchmarkPoolFIFO -benchmem -benchtime=150ms -count=5 .

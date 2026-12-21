@@ -1,6 +1,6 @@
 //go:build unix && !darwin && !openbsd
 
-package ddio
+package socket
 
 import (
 	"runtime"

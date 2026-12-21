@@ -2,6 +2,8 @@ package ddio
 
 import "time"
 
+const batchSize = 256
+
 // Only wake is called from another thread. ID zero is reserved for wakeups.
 type poller interface {
 	name() Backend
@@ -13,9 +15,12 @@ type poller interface {
 	close()
 }
 
+// Completion backends rearm after the callback has consumed data. Level-
+// triggered backends need no extra syscall.
+type readArmer interface{ armRead(int, uint64) error }
+
 type event struct {
 	id          uint64
 	read, write bool
-	completed   int
 	err         error
 }

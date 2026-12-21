@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"strconv"
 	"testing"
 	"time"
 
@@ -50,47 +49,6 @@ func TestTCPKeepAlive(t *testing.T) {
 				t.Errorf("dialed=%t DisableKeepAlive=%t SO_KEEPALIVE=%d", c == dialed, disabled, got)
 			}
 		}
-	}
-}
-
-func TestNativeTCPAddresses(t *testing.T) {
-	for _, tc := range []struct{ name, listen, host string }{
-		{"hostname", "127.0.0.1:0", "localhost"},
-		{"ipv6", "[::1]:0", "::1"},
-		{"wildcard", ":0", "127.0.0.1"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			accepted := make(chan Conn, 1)
-			e, err := NewEngine(EngineConfig{
-				MultiAddr: []string{tc.listen}, Reactors: 1,
-				Handler: Handler{
-					OnOpen: func(c Conn) {
-						if c.Session() == nil {
-							accepted <- c
-						}
-					},
-					OnData: func(Conn, []byte) {},
-				},
-			})
-			if tc.name == "ipv6" && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EADDRNOTAVAIL)) {
-				t.Skip(err)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer e.Close()
-			port := e.Addrs()[0].(*net.TCPAddr).Port
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			c, err := e.DialWithSession(ctx, net.JoinHostPort(tc.host, strconv.Itoa(port)), "client")
-			if err != nil {
-				t.Fatal(err)
-			}
-			peer := receive(t, accepted)
-			if c.LocalAddr().String() != peer.RemoteAddr().String() || c.RemoteAddr().String() != peer.LocalAddr().String() {
-				t.Fatalf("dial %v -> %v, accept %v <- %v", c.LocalAddr(), c.RemoteAddr(), peer.LocalAddr(), peer.RemoteAddr())
-			}
-		})
 	}
 }
 

@@ -5,7 +5,13 @@ import (
 	"io"
 	"syscall"
 
-	sock "github.com/nyan233/ddio/internal/conn_handler"
+	sock "github.com/nyan233/ddio/internal/socket"
+)
+
+const (
+	writeAttempts = 4
+	maxVectors    = 16
+	flushBudget   = 256 << 10
 )
 
 // Write accepts p in FIFO order. Only bytes from p count toward the result.
@@ -44,24 +50,6 @@ func (c *TCPConn) Write(p []byte) (int, error) {
 		c.notifyLocked()
 	}
 	return len(p), nil
-}
-
-// completeWrite runs on the completion-port owner, never on a business goroutine.
-func (c *TCPConn) completeWrite(n int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closing {
-		return
-	}
-	c.inFlight = false
-	c.consume(n)
-	if c.pending == 0 {
-		c.notifyLocked()
-		return
-	}
-	if err := c.r.p.setWrite(c, true); err != nil {
-		c.failLocked(err)
-	}
 }
 
 func (c *TCPConn) flush() {
@@ -108,7 +96,7 @@ func (c *TCPConn) sendLocked(p []byte, budget int) (int, error) {
 			if errors.Is(err, syscall.EINTR) {
 				continue
 			}
-			if wouldBlock(err) {
+			if sock.WouldBlock(err) {
 				break
 			}
 			return sent, err

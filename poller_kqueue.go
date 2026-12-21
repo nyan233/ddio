@@ -16,10 +16,9 @@ type kqueue struct {
 	events [batchSize]unix.Kevent_t
 }
 
-func nativePoller(cfg EngineConfig) (poller, error) {
-	if cfg.Backend != Auto && cfg.Backend != Kqueue {
-		return nil, ErrBackendUnavailable
-	}
+const nativeBackend = Kqueue
+
+func nativePoller() (poller, error) {
 	fd, err := unix.Kqueue()
 	if errors.Is(err, unix.ENOSYS) {
 		return nil, ErrBackendUnavailable
@@ -40,7 +39,7 @@ func nativePoller(cfg EngineConfig) (poller, error) {
 	}
 	return p, nil
 }
-func (*kqueue) name() Backend { return Kqueue }
+func (*kqueue) name() Backend { return nativeBackend }
 func (p *kqueue) close()      { unix.Close(p.fd); p.waker.close() }
 func (p *kqueue) add(fd int, id uint64) error {
 	if err := p.change(fd, unix.EVFILT_READ, unix.EV_ADD); err != nil {
@@ -89,4 +88,15 @@ func (p *kqueue) wait(dst []event, d time.Duration) (int, error) {
 		out++
 	}
 	return out, nil
+}
+
+func (p *kqueue) change(fd, filter, flags int) error {
+	var change unix.Kevent_t
+	unix.SetKevent(&change, fd, filter, flags)
+	for {
+		_, err := unix.Kevent(p.fd, []unix.Kevent_t{change}, nil, nil)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
 }

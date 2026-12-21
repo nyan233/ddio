@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/nyan233/ddio"
-	sock "github.com/nyan233/ddio/internal/conn_handler"
+	sock "github.com/nyan233/ddio/internal/socket"
 	"golang.org/x/sys/unix"
 )
 
@@ -77,11 +77,11 @@ func newLoadDialer() (func(string) (echoConn, error), int) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		fd, err := sock.DialTCP(ctx, unix.AF_INET, &unix.SockaddrInet4{Addr: addr.Addr().As4(), Port: int(addr.Port())})
+		fd, err := sock.DialTCP(ctx, addr)
 		if err != nil {
 			return nil, err
 		}
-		_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
+		sock.ConfigureTCP(fd, true)
 		if err = unix.SetNonblock(fd, false); err != nil {
 			unix.Close(fd)
 			return nil, err

@@ -7,7 +7,7 @@ import (
 	"syscall"
 	"time"
 
-	sock "github.com/nyan233/ddio/internal/conn_handler"
+	sock "github.com/nyan233/ddio/internal/socket"
 )
 
 type reactor struct {
@@ -53,6 +53,7 @@ func (r *reactor) stop() {
 func (r *reactor) run() {
 	defer r.e.workers.Done()
 	defer r.p.close()
+	armer, _ := r.p.(readArmer)
 	var events [batchSize]event
 	var work []*TCPConn
 	for {
@@ -93,14 +94,11 @@ func (r *reactor) run() {
 			}
 			if ev.read {
 				r.read(c)
-				if a, ok := r.p.(readArmer); ok && !c.isClosing() {
-					if err := a.armRead(c.fd, c.id); err != nil {
+				if armer != nil && !c.isClosing() {
+					if err := armer.armRead(c.fd, c.id); err != nil {
 						c.terminate(err)
 					}
 				}
-			}
-			if ev.completed > 0 {
-				c.completeWrite(ev.completed)
 			}
 			if ev.write {
 				c.flush()
@@ -108,9 +106,6 @@ func (r *reactor) run() {
 		}
 	}
 }
-
-// Completion backends resubmit the notification after a read callback.
-type readArmer interface{ armRead(int, uint64) error }
 
 func (r *reactor) read(c *TCPConn) {
 	h := r.e.cfg.Handler
@@ -148,15 +143,12 @@ func (r *reactor) syncConn(c *TCPConn, stop bool) {
 		}
 	}
 	want := c.pending > 0
-	// A completion may empty the queue just before another Write refills it.
-	resubmit := want && c.watching && !c.inFlight && r.p.name() == IOCP
-	if !c.closing && (c.watching != want || resubmit) {
+	if !c.closing && c.watching != want {
 		if err := r.p.setWrite(c, want); err != nil {
 			c.closing = true
 			c.cause = err
 		} else {
-			c.watching = want
-			r.pool.global.stats.changes.Add(1)
+			c.setWatching(want)
 		}
 	}
 	r.updateTimer(c)
@@ -203,4 +195,10 @@ func (r *reactor) syncConn(c *TCPConn, stop bool) {
 			}
 		}
 	}
+}
+
+// Called with c.mu held on transitions between idle and pending writes.
+func (c *TCPConn) setWatching(on bool) {
+	c.watching = on
+	c.r.pool.global.stats.changes.Add(1)
 }

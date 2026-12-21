@@ -26,10 +26,9 @@ type operation struct {
 	retired *segment
 }
 
-func nativePoller(cfg EngineConfig) (poller, error) {
-	if cfg.Backend != Auto && cfg.Backend != IOCP {
-		return nil, ErrBackendUnavailable
-	}
+const nativeBackend = IOCP
+
+func nativePoller() (poller, error) {
 	port, err := windows.CreateIoCompletionPort(windows.InvalidHandle, 0, 0, 1)
 	if errors.Is(err, windows.ERROR_NOT_SUPPORTED) {
 		return nil, ErrBackendUnavailable
@@ -39,7 +38,7 @@ func nativePoller(cfg EngineConfig) (poller, error) {
 	}
 	return &iocp{port: port, pending: make(map[*windows.Overlapped]*operation), writing: make(map[int]*operation)}, nil
 }
-func (*iocp) name() Backend { return IOCP }
+func (*iocp) name() Backend { return nativeBackend }
 func (p *iocp) add(fd int, id uint64) error {
 	if _, err := windows.CreateIoCompletionPort(windows.Handle(fd), p.port, uintptr(id), 1); err != nil {
 		return err
@@ -91,10 +90,66 @@ func (p *iocp) wait(dst []event, d time.Duration) (int, error) {
 	}
 	if op.writer != nil {
 		delete(p.writing, op.writer.fd)
-		if err == nil && n == 0 {
-			err = io.ErrNoProgress
-		}
+		p.completeWrite(op.writer, int(n), err)
+		return 0, nil
 	}
-	dst[0] = event{id: op.id, read: op.writer == nil, completed: int(n), err: err}
+	dst[0] = event{id: op.id, read: true, err: err}
 	return 1, nil
+}
+
+// A send completion belongs to its original writer even if the handle is
+// reused. Retired sends have already been handled by wait.
+func (p *iocp) completeWrite(c *TCPConn, n int, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.inFlight = false
+	if c.closing {
+		return
+	}
+	if err == nil && n == 0 {
+		err = io.ErrNoProgress
+	}
+	if err != nil {
+		c.failLocked(err)
+		return
+	}
+	c.consume(n)
+	if c.pending == 0 {
+		// Disarm before releasing the lock. A racing Write can then
+		// request a new send without waiting for a second reactor pass.
+		c.setWatching(false)
+		return
+	}
+	if err := p.setWrite(c, true); err != nil {
+		c.failLocked(err)
+	}
+}
+
+// A zero-length receive leaves all bytes in the socket for OnRead or
+// OnData. Rearming after a partial read notifies us of the remaining bytes.
+func (p *iocp) armRead(fd int, id uint64) error {
+	op := &operation{id: id}
+	var b windows.WSABuf
+	err := windows.WSARecv(windows.Handle(fd), &b, 1, nil, &op.flags, &op.ov, nil)
+	if err != nil && !errors.Is(err, windows.ERROR_IO_PENDING) {
+		return err
+	}
+	p.pending[&op.ov] = op
+	return nil
+}
+func (p *iocp) setWrite(c *TCPConn, on bool) error {
+	if !on {
+		return nil
+	}
+	op := &operation{id: c.id, writer: c}
+	head := c.head
+	b := windows.WSABuf{Len: uint32(head.end - head.start), Buf: &head.buf[head.start]}
+	err := windows.WSASend(windows.Handle(c.fd), &b, 1, nil, 0, &op.ov, nil)
+	if err != nil && !errors.Is(err, windows.ERROR_IO_PENDING) {
+		return err
+	}
+	p.pending[&op.ov] = op
+	p.writing[c.fd] = op
+	c.inFlight = true
+	return nil
 }

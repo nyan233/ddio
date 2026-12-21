@@ -2,4 +2,6 @@
 
 package ddio
 
-func nativePoller(EngineConfig) (poller, error) { return nil, ErrBackendUnavailable }
+const nativeBackend = Poll
+
+func nativePoller() (poller, error) { return nil, ErrBackendUnavailable }

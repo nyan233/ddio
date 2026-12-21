@@ -1,6 +1,6 @@
 //go:build linux || freebsd || dragonfly || illumos
 
-package conn_handler
+package socket
 
 import "golang.org/x/sys/unix"
 

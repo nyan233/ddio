@@ -1,6 +1,6 @@
 //go:build unix && !linux && !freebsd && !dragonfly && !illumos
 
-package conn_handler
+package socket
 
 import (
 	"syscall"

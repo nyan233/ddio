@@ -24,7 +24,7 @@ ddio 管理 TCP 连接、事件通知和有界的待发送数据。应用控制�
 | [Engine](../engine.go) 根据 CPU 数和地址权重创建监听循环，[每个监听循环](../dispatcher_listener.go) 又创建一组连接循环。[每个连接循环](../dispatcher_connection.go) 启动就申请 4 MiB 和 8 MiB 两个池 | Engine 统一限定连接 Reactor 总数。以 16 核、单地址、`level=10` 为例，当前会申请 256 × 12 MiB = 3 GiB 的池容量，实际驻留量另测 |
 | [读事件处理](../dispatcher_connection.go) 每轮构造 `TCPConn`，预先分配写缓冲，只在 `OnData` 返回时检查待写数据 | 接入时创建持久连接。任意 goroutine 的 `Write` 都能独立推进发送 |
 | [现有写路径](../conn_tcp.go) 只追加数据。写循环即使没写完也会释放缓冲并切回读模式 | 直写优先，完整保留未发送后缀。读写监听可以同时存在 |
-| [当前内存池](../mempool.go) 从头扫描 Bitmap，位图位置与切片偏移还相差一块 | 先补重叠和回收测试，再实现按需分配、可跨 Reactor 调剂的池 |
+| 旧池从头扫描位图，位图位置与切片偏移相差一块 | [写队列内存池](../pool.go) 按需分配，整组回收，可跨 Reactor 调剂 |
 
 ## 2. 连接归属与事件循环
 
@@ -44,7 +44,7 @@ ddio 管理 TCP 连接、事件通知和有界的待发送数据。应用控制�
 ```
 
 1. **启动**。先校验地址、回调和资源上限，完成后端选择及初始化，再启动接入。监听多个地址时共享一组 Reactor。`SO_REUSEPORT` 可用时允许多个监听者，否则每个地址一个监听者。任一步失败都按逆序释放本次已创建的资源。
-2. **接入**。Accept 或 Dial 成功后，设置非阻塞模式或接入对应的完成端口。沿用 [Balanced](../interface.go) 的选择职责，默认轮询。每条连接只选一次 Reactor，固定到关闭。多个监听者共享均衡器时保证选择操作并发安全。
+2. **接入**。Accept 或 Dial 成功后，设置非阻塞模式或接入对应的完成端口。默认按递增连接 ID 轮询分配 Reactor，连接在关闭前归属不变。自定义 [Balanced](../interface.go) 只需实现 `Target`，同一个 Engine 串行调用该方法。
 3. **发布**。所属 Reactor 建立连接表项，完成注册，串行调用 `OnOpen`，之后才派发读取回调。连接持有稳定 ID，事件携带可验证的注册标识，防止 FD 被复用后旧事件命中新连接。平台句柄保留原生宽度，不能沿用 [Event](../event.go) 的 `int32` 存储所有平台句柄。
 4. **运行**。同一连接的回调在所属 Reactor 上串行执行。工作线程可并发调用 `Write` 和 `Close`。Reactor 负责更改监听集合、终结连接及执行定时任务。每轮限制单连接工作量，避免繁忙连接独占循环。
 5. **停止**。先停止接入，唤醒所有循环，按立即关闭规则处理存量连接，等待在途操作释放引用，再关闭后端和全局池。启动失败和重复停止都不能遗留 FD、映射或 goroutine。
@@ -235,7 +235,7 @@ Linux 上，`MADV_DONTNEED` 可用于释放冷页并保留地址映射，`MADV_F
 
 - **选择时机**。编译时按平台纳入可用实现。启动时 `Auto` 优先选择满足所需能力的原生后端。回退只针对实现缺失或能力不支持。资源耗尽、权限或配置错误直接返回。允许显式选择 poll 以运行同一套测试。显式指定不可用后端时返回错误，记录最终后端及回退原因。
 - **就绪通知**。读写可同时就绪，后端与派发器都要保留组合标志。LT 允许本轮少读，后续仍能继续。可写条件长期成立时禁止空队列持续监听写。ET 不进入首版默认路径。参见 [epoll(7)](https://man7.org/linux/man-pages/man7/epoll.7.html)、[kqueue(2)](https://man.freebsd.org/cgi/man.cgi?query=kqueue&sektion=2) 和 [poll(2)](https://man7.org/linux/man-pages/man2/poll.2.html)。
-- **完成通知**。Windows 的 `OnRead` 和 `OnData` 默认都使用 IOCP。[零长度 WSARecv](../sys_iocp.go) 只负责通知，字节留在套接字中供回调读取。回调结束后重新提交接收，即使只读了一部分也能继续收到通知。异步发送按连接保持顺序，在途数据计入积压预算，取消后仍需等完成通知才能归还缓冲。显式指定 `Poll` 可使用 [WSAPoll](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsapoll)。参见 [端口关联](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-createiocompletionport) 和 [WSASend](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsasend)。
+- **完成通知**。Windows 的 `OnRead` 和 `OnData` 默认都使用 IOCP。[零长度 WSARecv](../poller_iocp.go) 只负责通知，字节留在套接字中供回调读取。回调结束后重新提交接收，即使只读了一部分也能继续收到通知。异步发送按连接保持顺序，在途数据计入积压预算，取消后仍需等完成通知才能归还缓冲。显式指定 `Poll` 可使用 [WSAPoll](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsapoll)。参见 [端口关联](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-createiocompletionport) 和 [WSASend](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsasend)。
 - **适配范围**。除 Poller 外，还要覆盖 Listener、Socket 读写与关闭、唤醒和页管理。Go 的 [构建约束](https://pkg.go.dev/cmd/go#hdr-Build_constraints) 允许 Android 匹配 Linux，iOS 匹配 Darwin。交叉编译只能证明源码可构建，平台声明需要原生运行测试。
 
 [epoll](../poller_epoll.go)、[kqueue](../poller_kqueue.go)、[poll](../poller.go)、[IOCP](../poller_iocp.go) 和 [WSAPoll](../poller_windows.go) 均有原生回环测试，实测范围见[预览版记录](preview.md)。
@@ -244,11 +244,11 @@ Linux 上，`MADV_DONTNEED` 可用于释放冷页并保留地址映射，`MADV_F
 
 先保持 ddio 可以独立构建和测试。预览版将[适配代码](../integration/littlerpc/)放在独立 Go 模块，便于合入 LittleRPC 的 `plugins/ddio` 前验证互通，由插件依赖 ddio。协议、编解码、业务协程池和请求生命周期都留给上层。
 
-| 当前用法 | 目标用法 |
+| 旧版用法 | 当前用法 |
 | --- | --- |
 | `ConnectionEventHandler.OnInit`、`ConnConfig` | Engine 启动前确定参数，单条连接初始化放在 `OnOpen` |
 | `OnData(*TCPConn)` 配合 `TakeReadBytes` | 用 `OnData(conn, data)` 借用字节，或用 `OnRead(conn)` 自读 |
-| `OnDataNBlock`、`Next`、`RegisterAfterHandler` | 分帧与后续读取由 Reader、Parser 控制。当前接口与实现的签名还不一致，迁移前列出调用点 |
+| `OnDataNBlock`、`Next`、`RegisterAfterHandler` | 分帧与后续读取由 Reader、Parser 控制 |
 | `WriteBytes`、`TakeWriteBuffer` | 改用返回 `(n, error)` 的 `Write`，队列保持私有 |
 | `Addr`、`SetDeadLine`、`SetTimeout` | 区分本地与远端地址，以 `time.Time` 表达截止时间 |
 | 延迟关闭、分散的 `OnError` 和 `OnClose` | 连接终止统一走带原因的 `OnClose`，启动和监听错误由 Engine 返回或报告 |
@@ -269,9 +269,9 @@ Linux 上，`MADV_DONTNEED` 可用于释放冷页并保留地址映射，`MADV_F
 
 | 顺序 | 工作范围 | 完成条件 |
 | --- | --- | --- |
-| 1. 固化行为 | [现有测试](../engine_test.go)、[池测试](../mempool_test.go)、系统调用替身 | 有确定性用例复现活跃缓冲重叠、首块无法复用、64 块归还后容量不足、短写丢尾和回调结束后无法发送。各用例有超时和字节断言 |
+| 1. 固化行为 | [现有测试](../engine_test.go)、[池测试](../pool_test.go)、系统调用替身 | 有确定性用例复现活跃缓冲重叠、首块无法复用、64 块归还后容量不足、短写丢尾和回调结束后无法发送。各用例有超时和字节断言 |
 | 2. 建立连接模型 | [Engine](../engine.go)、[监听派发](../dispatcher_listener.go)、[连接派发](../dispatcher_connection.go)、[Conn](../conn_tcp.go)、[定时器](../timer_heap.go) | 同一连接跨事件保持身份。Accept、Dial、读回调、截止时间更新、关闭和失败回滚均可测。实现 poll 参考路径与唤醒 |
-| 3. 实现有序写与内存池 | [TCPConn](../conn_tcp.go)、[MemoryPool](../mempool.go)、[Socket 操作](../internal/conn_handler/) | 通过第 4 节字节核算和监听转换表，完成跨线程写、分段回收、预算控制及页回收。业务线程写入无需等待下一次读事件 |
+| 3. 实现有序写与内存池 | [TCPConn](../conn_tcp.go)、[写队列内存池](../pool.go)、[Socket 操作](../internal/socket/) | 通过第 4 节字节核算和监听转换表，完成跨线程写、分段回收、预算控制及页回收。业务线程写入无需等待下一次读事件 |
 | 4. 接入原生后端 | [epoll](../poller_epoll.go)、[kqueue](../poller_kqueue.go)、[IOCP](../poller_iocp.go)、平台 Listener | Linux LT 和 macOS kqueue 先与 poll 跑通同套就绪测试。Windows 分别覆盖 WSAPoll 和 IOCP 完成测试，未完成的平台单独标注 |
 | 5. 验证容量和集成 | 最小 TCP 压测服务、LittleRPC 插件、示例 | 独立交付 C1M 记录与 RPC 对照报告。切换 LittleRPC 默认值只依据其兼容性和性能验证 |
 

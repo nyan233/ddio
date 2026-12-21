@@ -109,6 +109,20 @@ func TestSendBudgetAndErrors(t *testing.T) {
 		})
 	}
 }
+func TestWriteLimitClosesConnection(t *testing.T) {
+	c, k, _ := scriptedConn(t, 300)
+	k.steps = []int{-1, -1}
+	if n, err := c.Write(make([]byte, 100)); n != 100 || err != nil {
+		t.Fatal(n, err)
+	}
+	if n, err := c.Write(make([]byte, 200)); n != 0 || !errors.Is(err, ErrWriteBufferFull) {
+		t.Fatal(n, err)
+	}
+	if _, err := c.Write(nil); !errors.Is(err, ErrConnClosed) {
+		t.Fatal(err)
+	}
+}
+
 func TestExclusiveWriteLimit(t *testing.T) {
 	for _, limit := range []int{149, 150, 151} {
 		c, k, _ := scriptedConn(t, limit)
