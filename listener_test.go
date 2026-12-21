@@ -83,18 +83,27 @@ func TestReactorSelection(t *testing.T) {
 	}
 }
 
-func TestInvalidTargetClosesSocket(t *testing.T) {
-	closed := make(chan error, 1)
-	server := testEngine(t, EngineConfig{MultiAddr: []string{"127.0.0.1:0"}, Handler: Handler{
-		OnData: func(Conn, []byte) {}, OnClose: func(_ Conn, err error) { closed <- err },
-	}})
+func TestInvalidTargetRejectsBeforeConnect(t *testing.T) {
+	server, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
 	client := testEngine(t, EngineConfig{Reactors: 1, Balance: fixedTarget(1), Handler: Handler{OnRead: func(Conn) {}}})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if _, err := client.Dial(ctx, server.Addrs()[0].String()); !errors.Is(err, ErrInvalidTarget) {
+	if _, err := client.Dial(ctx, server.Addr().String()); !errors.Is(err, ErrInvalidTarget) {
 		t.Fatal(err)
 	}
-	receive(t, closed)
+	if err := server.SetDeadline(time.Now().Add(30 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if peer, err := server.Accept(); err == nil {
+		peer.Close()
+		t.Fatal("connected before selecting a reactor")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatal(err)
+	}
 	if client.Stats().Connections != 0 {
 		t.Fatal("registered invalid target")
 	}

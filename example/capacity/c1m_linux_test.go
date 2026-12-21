@@ -3,7 +3,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -75,9 +74,7 @@ func newLoadDialer() (func(string) (echoConn, error), int) {
 		if err != nil || !addr.Addr().Is4() || !addr.Addr().IsPrivate() {
 			return nil, fmt.Errorf("invalid WSL host %q", host)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		fd, err := sock.DialTCP(ctx, addr)
+		fd, err := dialLoadSocket(addr, time.Now().Add(10*time.Second))
 		if err != nil {
 			return nil, err
 		}
@@ -88,6 +85,45 @@ func newLoadDialer() (func(string) (echoConn, error), int) {
 		}
 		return loadSocket(fd), nil
 	}, 6
+}
+
+// The external load generator uses a fixed number of blocking workers and
+// retains only an fd per connection. It does not run a ddio client engine.
+func dialLoadSocket(addr netip.AddrPort, deadline time.Time) (int, error) {
+	family, peer, err := sock.Target(addr)
+	if err != nil {
+		return -1, err
+	}
+	fd, err := sock.TCPSocket(family)
+	if err != nil {
+		return -1, err
+	}
+	fds := []unix.PollFd{sock.NewPollFD(fd, sock.PollWrite)}
+	err = sock.StartConnect(fd, peer)
+	for err == nil {
+		left := time.Until(deadline)
+		if left <= 0 {
+			err = os.ErrDeadlineExceeded
+			break
+		}
+		n, pollErr := unix.Poll(fds, int(left/time.Millisecond)+1)
+		if pollErr == unix.EINTR || (pollErr == nil && n == 0) {
+			continue
+		}
+		if pollErr != nil {
+			err = pollErr
+			break
+		}
+		err = sock.CheckConnect(fd)
+		if err == nil {
+			return fd, nil
+		}
+		if err == sock.ErrConnectPending {
+			err = nil
+		}
+	}
+	unix.Close(fd)
+	return -1, err
 }
 
 func (c loadSocket) SetDeadline(deadline time.Time) error {

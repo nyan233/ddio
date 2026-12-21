@@ -47,9 +47,26 @@ func newPoll() (poller, error) {
 
 func (*pollSet) name() Backend { return Poll }
 func (p *pollSet) add(fd int, id uint64) error {
+	p.watch(fd, id, sock.PollRead)
+	return nil
+}
+func (p *pollSet) watch(fd int, id uint64, events int16) {
 	p.slots[fd] = len(p.fds)
-	p.fds = append(p.fds, sock.NewPollFD(fd, sock.PollRead))
+	p.fds = append(p.fds, sock.NewPollFD(fd, events))
 	p.ids = append(p.ids, id)
+}
+func (p *pollSet) connect(fd int, id uint64, peer sock.Addr) error {
+	if err := sock.StartConnect(fd, peer); err != nil {
+		return err
+	}
+	p.watch(fd, id, sock.PollWrite)
+	return nil
+}
+func (p *pollSet) finishConnect(fd int, id uint64) error {
+	if err := sock.CheckConnect(fd); err != nil {
+		return err
+	}
+	p.fds[p.slots[fd]].Events = sock.PollRead
 	return nil
 }
 func (p *pollSet) setWrite(c *TCPConn, on bool) error {

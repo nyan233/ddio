@@ -18,6 +18,7 @@ type Engine struct {
 	listeners []*tcpListener
 	next      atomic.Uint64
 	balanceMu sync.Mutex
+	lookupMu  sync.Mutex // serialize starting DNS workers with shutdown
 	workers   sync.WaitGroup
 	once      sync.Once
 	done      chan struct{}
@@ -101,7 +102,9 @@ func (e *Engine) Stop() { e.stop(nil) }
 func (e *Engine) stop(err error) {
 	e.once.Do(func() {
 		e.err = err
+		e.lookupMu.Lock()
 		e.cancel()
+		e.lookupMu.Unlock()
 		for _, l := range e.listeners {
 			l.Close()
 		}

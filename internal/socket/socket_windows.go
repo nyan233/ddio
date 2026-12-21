@@ -61,10 +61,9 @@ type (
 )
 
 const (
-	ipv4        = windows.AF_INET
-	ipv6        = windows.AF_INET6
-	connected   = windows.WSAEISCONN
-	interrupted = windows.WSAEINTR
+	ipv4      = windows.AF_INET
+	ipv6      = windows.AF_INET6
+	connected = windows.WSAEISCONN
 )
 
 func localAddr(fd int) (Addr, error) { return windows.Getsockname(windows.Handle(fd)) }

@@ -13,14 +13,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestPendingDialDeadline(t *testing.T) {
+func saturatedListener(t *testing.T) string {
+	t.Helper()
 	// A Linux listen backlog of zero holds one completed handshake. Leave
 	// it queued to keep the next nonblocking connect pending on loopback.
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unix.Close(fd)
+	t.Cleanup(func() { unix.Close(fd) })
 	if err := unix.Bind(fd, &unix.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +37,12 @@ func TestPendingDialDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer first.Close()
+	t.Cleanup(func() { first.Close() })
+	return addr
+}
+
+func TestPendingDialDeadline(t *testing.T) {
+	addr := saturatedListener(t)
 	e := testEngine(t, EngineConfig{Reactors: 1, Handler: Handler{OnRead: func(Conn) {}}})
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel()
@@ -46,6 +52,58 @@ func TestPendingDialDeadline(t *testing.T) {
 	}
 	if time.Since(start) > time.Second || e.Stats().Connections != 0 {
 		t.Fatal("pending dial outlived its deadline or registered a connection")
+	}
+}
+
+func TestPendingDialAsync(t *testing.T) {
+	addr := saturatedListener(t)
+	server := testEngine(t, EngineConfig{MultiAddr: []string{"127.0.0.1:0"}, Handler: Handler{OnData: func(Conn, []byte) {}}})
+	for _, backend := range []Backend{Auto, Poll} {
+		t.Run("backend-"+string(backend), func(t *testing.T) {
+			client := testEngine(t, EngineConfig{Reactors: 1, Backend: backend, Handler: Handler{OnData: func(Conn, []byte) {}}})
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			failed := make(chan dialResult, 3)
+			done := func(c Conn, err error) { failed <- dialResult{c, err} }
+			if err := client.DialAsync(ctx, addr, done); err != nil {
+				t.Fatal(err)
+			}
+			deadline, expire := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer expire()
+			if err := client.DialAsync(deadline, addr, done); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.DialAsync(context.Background(), addr, done); err != nil {
+				t.Fatal(err)
+			}
+			// The same reactor must process another handshake while the
+			// first three are pending, without counting them as live.
+			c, err := client.Dial(ctx, server.Addrs()[0].String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := client.Stats().Connections; n != 1 {
+				t.Fatalf("%d live connections, want one", n)
+			}
+			c.Close()
+			for _, want := range []error{context.DeadlineExceeded, context.Canceled, ErrEngineClosed} {
+				switch want {
+				case context.Canceled:
+					cancel()
+				case ErrEngineClosed:
+					client.Stop()
+				}
+				if got := receive(t, failed); got.conn != nil || !errors.Is(got.err, want) {
+					t.Fatalf("dial result %+v, want %v", got, want)
+				}
+			}
+			if err := client.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if len(client.loops[0].conns) != 0 || len(failed) != 0 {
+				t.Fatal("pending socket or duplicate callback after shutdown")
+			}
+		})
 	}
 }
 
@@ -70,12 +128,15 @@ func TestSingleFreeFD(t *testing.T) {
 	}
 	defer l.Close()
 	addr := l.Addr().String()
+	var client *Engine
 	if mode == "accept" {
 		peer, err := net.DialTimeout("tcp", addr, time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer peer.Close()
+	} else {
+		client = testEngine(t, EngineConfig{Reactors: 1, Handler: Handler{OnRead: func(Conn) {}}})
 	}
 
 	var limit unix.Rlimit
@@ -92,19 +153,25 @@ func TestSingleFreeFD(t *testing.T) {
 	}
 	unix.Close(next)
 
-	var s socket
+	var got int
 	if mode == "accept" {
-		s, err = l.accept()
+		s, err := l.accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(s.fd)
+		got = s.fd
 	} else {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		s, err = cfg.dialSocket(ctx, addr)
+		c, err := client.Dial(ctx, addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		got = c.(*TCPConn).fd
 	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unix.Close(s.fd)
-	if s.fd != next {
-		t.Fatalf("fd=%d, want %d", s.fd, next)
+	if got != next {
+		t.Fatalf("fd=%d, want %d", got, next)
 	}
 }

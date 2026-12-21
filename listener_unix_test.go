@@ -60,16 +60,14 @@ func TestDialErrors(t *testing.T) {
 	}
 	addr := l.Addr().String()
 	l.Close()
+	e := testEngine(t, EngineConfig{Handler: Handler{OnRead: func(Conn) {}}})
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if s, err := cfg.dialSocket(ctx, addr); !errors.Is(err, unix.ECONNREFUSED) {
-		if err == nil {
-			unix.Close(s.fd)
-		}
+	if _, err := e.Dial(ctx, addr); !errors.Is(err, unix.ECONNREFUSED) {
 		t.Fatalf("dial closed listener: %v", err)
 	}
 	cancel()
-	if _, err := cfg.dialSocket(ctx, addr); !errors.Is(err, context.Canceled) {
+	if _, err := e.Dial(ctx, addr); !errors.Is(err, context.Canceled) {
 		t.Fatalf("dial canceled context: %v", err)
 	}
 }

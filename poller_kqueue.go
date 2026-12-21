@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	sock "github.com/nyan233/ddio/internal/socket"
 	"golang.org/x/sys/unix"
 )
 
@@ -47,6 +48,25 @@ func (p *kqueue) add(fd int, id uint64) error {
 	}
 	p.ids[fd] = id
 	return nil
+}
+func (p *kqueue) connect(fd int, id uint64, peer sock.Addr) error {
+	if err := sock.StartConnect(fd, peer); err != nil {
+		return err
+	}
+	if err := p.change(fd, unix.EVFILT_WRITE, unix.EV_ADD); err != nil {
+		return err
+	}
+	p.ids[fd] = id
+	return nil
+}
+func (p *kqueue) finishConnect(fd int, id uint64) error {
+	if err := sock.CheckConnect(fd); err != nil {
+		return err
+	}
+	if err := p.change(fd, unix.EVFILT_WRITE, unix.EV_DELETE); err != nil {
+		return err
+	}
+	return p.add(fd, id)
 }
 func (p *kqueue) setWrite(c *TCPConn, on bool) error {
 	if on {

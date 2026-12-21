@@ -16,7 +16,9 @@ func (e *Engine) Attach(ctx context.Context, conn *net.TCPConn, session any) (Co
 	if err != nil {
 		return nil, err
 	}
-	return e.attach(ctx, s, session)
+	return e.waitDial(ctx, func(done func(Conn, error)) error {
+		return e.register(s, session, &dialAttempt{ctx: ctx, done: done})
+	})
 }
 
 func detachSocket(conn *net.TCPConn) (socket, error) {

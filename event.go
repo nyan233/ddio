@@ -1,6 +1,10 @@
 package ddio
 
-import "time"
+import (
+	"time"
+
+	sock "github.com/nyan233/ddio/internal/socket"
+)
 
 const batchSize = 256
 
@@ -8,6 +12,9 @@ const batchSize = 256
 type poller interface {
 	name() Backend
 	add(fd int, id uint64) error
+	// connect registers a pending socket. Only finishConnect enables reads.
+	connect(fd int, id uint64, peer sock.Addr) error
+	finishConnect(fd int, id uint64) error
 	setWrite(c *TCPConn, on bool) error
 	remove(fd int)
 	wait([]event, time.Duration) (int, error)

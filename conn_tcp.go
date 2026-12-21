@@ -22,7 +22,7 @@ type TCPConn struct {
 	pending    int
 	deadlines  *deadlines
 	cause      error
-	ready      chan error
+	dial       *dialAttempt // cleared before OnOpen
 
 	closing, dirty, watching   bool
 	inFlight, opened, finished bool

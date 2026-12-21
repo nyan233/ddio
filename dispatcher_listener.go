@@ -1,7 +1,6 @@
 package ddio
 
 import (
-	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -17,15 +16,23 @@ type socket struct {
 	local, remote netip.AddrPort
 }
 
-// Both Accept and Dial hand ownership of the original socket to the reactor.
 func (cfg *EngineConfig) connected(fd int, peer sock.Addr) (socket, error) {
-	local, remote, err := sock.Endpoints(fd, peer)
-	if err != nil {
+	s := socket{fd: fd}
+	if err := cfg.configure(&s, peer); err != nil {
 		sock.Close(fd)
 		return socket{}, err
 	}
-	sock.ConfigureTCP(fd, cfg.DisableKeepAlive)
-	return socket{fd: fd, local: local, remote: remote}, nil
+	return s, nil
+}
+
+func (cfg *EngineConfig) configure(s *socket, peer sock.Addr) error {
+	local, remote, err := sock.Endpoints(s.fd, peer)
+	if err != nil {
+		return err
+	}
+	s.local, s.remote = local, remote
+	sock.ConfigureTCP(s.fd, cfg.DisableKeepAlive)
+	return nil
 }
 
 func (e *Engine) acceptLoop(l *tcpListener) {
@@ -49,13 +56,13 @@ func (e *Engine) acceptLoop(l *tcpListener) {
 			e.stop(err)
 			return
 		}
-		if _, err = e.register(s, nil, nil); err != nil && e.ctx.Err() == nil {
+		if err = e.register(s, nil, nil); err != nil && e.ctx.Err() == nil {
 			e.report(err)
 		}
 	}
 }
 
-func (e *Engine) register(s socket, session any, ready chan error) (*TCPConn, error) {
+func (e *Engine) register(s socket, session any, dial *dialAttempt) error {
 	id := e.next.Add(1)
 	target := int((id - 1) % uint64(len(e.loops)))
 	if b := e.cfg.Balance; b != nil {
@@ -64,66 +71,14 @@ func (e *Engine) register(s socket, session any, ready chan error) (*TCPConn, er
 		e.balanceMu.Unlock()
 		if target < 0 || target >= len(e.loops) {
 			sock.Close(s.fd)
-			return nil, ErrInvalidTarget
+			return ErrInvalidTarget
 		}
 	}
 	r := e.loops[target]
-	c := &TCPConn{socket: s, r: r, id: id, session: session, ready: ready, dirty: true}
+	c := &TCPConn{socket: s, r: r, id: id, session: session, dial: dial, dirty: true}
 	if !r.enqueue(c) {
 		sock.Close(s.fd)
-		return nil, ErrEngineClosed
+		return ErrEngineClosed
 	}
-	return c, nil
-}
-
-// Dial establishes a connection and waits for OnOpen. Do not call it
-// synchronously from a callback running on this engine.
-func (e *Engine) Dial(ctx context.Context, address string) (Conn, error) {
-	return e.DialWithSession(ctx, address, nil)
-}
-
-// DialWithSession installs session before OnOpen and the first read.
-func (e *Engine) DialWithSession(ctx context.Context, address string, session any) (Conn, error) {
-	addr, err := tcpAddress(address)
-	if err != nil {
-		return nil, err
-	}
-	if e.ctx.Err() != nil {
-		return nil, ErrEngineClosed
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	go func() {
-		select {
-		case <-ctx.Done():
-		case <-e.ctx.Done():
-			cancel()
-		}
-	}()
-	s, err := e.cfg.dialSocket(ctx, addr)
-	if err != nil {
-		return nil, err
-	}
-	return e.attach(ctx, s, session)
-}
-
-func (e *Engine) attach(ctx context.Context, s socket, session any) (Conn, error) {
-	done := make(chan error, 1)
-	c, err := e.register(s, session, done)
-	if err != nil {
-		return nil, err
-	}
-	select {
-	case err = <-done:
-		if err != nil {
-			return nil, err
-		}
-		return c, nil
-	case <-ctx.Done():
-		c.terminate(ctx.Err())
-		return nil, ctx.Err()
-	case <-e.ctx.Done():
-		c.terminate(ErrEngineClosed)
-		return nil, ErrEngineClosed
-	}
+	return nil
 }

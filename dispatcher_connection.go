@@ -85,7 +85,14 @@ func (r *reactor) run() {
 		}
 		for _, ev := range events[:n] {
 			c := r.conns[ev.id]
-			if c == nil || c.isClosing() {
+			if c == nil {
+				continue
+			}
+			if !c.opened {
+				r.openConn(c, false, ev.err)
+				continue
+			}
+			if c.isClosing() {
 				continue
 			}
 			if ev.err != nil {
@@ -122,6 +129,10 @@ func (r *reactor) read(c *TCPConn) {
 // Re-evaluate the desired state under the write lock. A late write can
 // supersede a pending disarm without losing the writable notification.
 func (r *reactor) syncConn(c *TCPConn, stop bool) {
+	if !c.opened {
+		r.openConn(c, stop, nil)
+		return
+	}
 	c.mu.Lock()
 	if c.finished {
 		c.mu.Unlock()
@@ -130,17 +141,6 @@ func (r *reactor) syncConn(c *TCPConn, stop bool) {
 	if stop && !c.closing {
 		c.closing = true
 		c.cause = ErrEngineClosed
-	}
-	opening := !c.opened
-	if opening && !c.closing {
-		if err := r.p.add(c.fd, c.id); err != nil {
-			c.cause = err
-			c.closing = true
-		} else {
-			c.opened = true
-			r.conns[c.id] = c
-			r.pool.global.stats.connections.Add(1)
-		}
 	}
 	want := c.pending > 0
 	if !c.closing && c.watching != want {
@@ -153,29 +153,17 @@ func (r *reactor) syncConn(c *TCPConn, stop bool) {
 	}
 	r.updateTimer(c)
 	c.dirty = false
-	ready := c.ready
-	c.ready = nil
-	h := r.e.cfg.Handler
 	if c.closing {
 		cause := c.cause
-		if c.opened {
-			r.p.remove(c.fd)
-			delete(r.conns, c.id)
-			r.pool.global.stats.connections.Add(-1)
-		}
+		r.p.remove(c.fd)
+		delete(r.conns, c.id)
+		r.pool.global.stats.connections.Add(-1)
 		sock.Close(c.fd)
 		c.discard()
 		c.finished = true
 		c.mu.Unlock()
-		if ready != nil {
-			ready <- cause
-		}
-		if c.opened {
-			if h.OnClose != nil {
-				h.OnClose(c, cause)
-			}
-		} else if ready == nil && !stop {
-			r.e.report(cause)
+		if onClose := r.e.cfg.Handler.OnClose; onClose != nil {
+			onClose(c, cause)
 		}
 		c.mu.Lock()
 		c.session = nil
@@ -183,18 +171,6 @@ func (r *reactor) syncConn(c *TCPConn, stop bool) {
 		return
 	}
 	c.mu.Unlock()
-	if opening {
-		if h.OnOpen != nil {
-			h.OnOpen(c)
-		}
-		if ready != nil {
-			if c.isClosing() {
-				ready <- ErrConnClosed
-			} else {
-				ready <- nil
-			}
-		}
-	}
 }
 
 // Called with c.mu held on transitions between idle and pending writes.

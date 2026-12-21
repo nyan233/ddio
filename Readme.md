@@ -44,7 +44,7 @@ func main() {
 }
 ```
 
-- `NewEngine` 直接启动监听。省略 `MultiAddr` 可创建客户端，使用 `Dial(ctx, addr)` 或 `DialWithSession(ctx, addr, state)` 建连。
+- `NewEngine` 直接启动监听。省略 `MultiAddr` 可创建纯客户端。同一个 Engine 也可同时监听和拨号。
 - Unix 上，接入和拨号直接把原生非阻塞套接字交给 Reactor，无需复制描述符。仅 `Attach` 接管外部 `*net.TCPConn` 时需要复制描述符并关闭原连接对象，调用后请使用返回的 `Conn`。
 - Windows 上 `OnRead` 和 `OnData` 默认都使用 IOCP。可通过 `EngineConfig{Backend: ddio.Poll}` 显式选择 WSAPoll。自动选择时，若系统不支持 IOCP，会回退到 WSAPoll。
 - Unix 上接入和拨出的 TCP 连接默认开启保活，在系统支持时设置 15 秒空闲时间、15 秒探测间隔和 9 次探测。设置 `EngineConfig.DisableKeepAlive` 可关闭这些连接的 TCP 保活，适用于业务已有心跳或需要测量纯空闲连接的场景。`Attach` 保留原连接设置。Windows 原生套接字默认关闭保活。
@@ -52,6 +52,32 @@ func main() {
 - `Write` 可并发调用。成功返回后可立即复用输入，未发送的后缀由库持有。达到积压上限会关闭该连接并返回 `ErrWriteBufferFull`。关闭会丢弃待发数据。
 - 同一条连接的回调串行执行。耗时业务移交给工作线程。回调内可调用 `Conn.Close` 或 `Engine.Stop`，在循环外使用 `Engine.Wait` 或 `Engine.Close` 等待退出。
 - 通过 `Engine.Stats()` 查看连接数、排队字节、直写次数、映射容量等。使用 `Engine.Trim()` 回收整组空闲页。
+
+## 客户端拨号
+
+`Dial(ctx, addr)` 和 `DialWithSession(ctx, addr, state)` 会等待建连和 `OnOpen` 返回。在同一 Engine 的回调里请用 `DialAsync` 或 `DialAsyncWithSession`，让 Reactor 继续处理事件。
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+err := engine.DialAsync(ctx, "127.0.0.1:9000", func(c ddio.Conn, err error) {
+    defer cancel()
+    if err != nil {
+        log.Print(err)
+        return
+    }
+    if _, err := c.Write([]byte("hello")); err != nil {
+        log.Print(err)
+    }
+})
+if err != nil {
+    cancel()
+    log.Print(err)
+}
+```
+
+- 直接返回错误表示请求未提交，不会执行完成回调。提交成功后，完成回调恰好执行一次。失败时收到 `(nil, err)`。回调应尽快返回。
+- `DialAsyncWithSession(ctx, addr, state, done)` 在 `OnOpen` 前设置 Session。成功时，所属 Reactor 依次调用 `OnOpen`、`done(c, nil)`，之后才处理首个读事件。建连成功后取消 `ctx` 不会关闭连接。
+- Windows 默认由 IOCP 接收 `ConnectEx` 完成通知。Unix 和显式选择的 WSAPoll 使用非阻塞 `connect`，在收到可写或错误事件后检查 `SO_ERROR`。域名解析在 Reactor 外执行。
 
 ## 从旧版迁移
 

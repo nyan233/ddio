@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	sock "github.com/nyan233/ddio/internal/socket"
 	"golang.org/x/sys/windows"
 )
 
@@ -22,6 +23,7 @@ type operation struct {
 	ov      windows.Overlapped
 	id      uint64
 	flags   uint32
+	connect bool
 	writer  *TCPConn
 	retired *segment
 }
@@ -39,8 +41,40 @@ func nativePoller() (poller, error) {
 	return &iocp{port: port, pending: make(map[*windows.Overlapped]*operation), writing: make(map[int]*operation)}, nil
 }
 func (*iocp) name() Backend { return nativeBackend }
+func (p *iocp) associate(fd int, id uint64) error {
+	_, err := windows.CreateIoCompletionPort(windows.Handle(fd), p.port, uintptr(id), 1)
+	return err
+}
 func (p *iocp) add(fd int, id uint64) error {
-	if _, err := windows.CreateIoCompletionPort(windows.Handle(fd), p.port, uintptr(id), 1); err != nil {
+	if err := p.associate(fd, id); err != nil {
+		return err
+	}
+	return p.armRead(fd, id)
+}
+func (p *iocp) connect(fd int, id uint64, peer sock.Addr) error {
+	// ConnectEx requires a bound socket. Associate it before submission so
+	// even an immediate success is delivered through this completion port.
+	var local windows.Sockaddr = &windows.SockaddrInet4{}
+	if _, ok := peer.(*windows.SockaddrInet6); ok {
+		local = &windows.SockaddrInet6{}
+	}
+	h := windows.Handle(fd)
+	if err := windows.Bind(h, local); err != nil {
+		return err
+	}
+	if err := p.associate(fd, id); err != nil {
+		return err
+	}
+	op := &operation{id: id, connect: true}
+	err := windows.ConnectEx(h, peer, nil, 0, nil, &op.ov)
+	if err != nil && !errors.Is(err, windows.ERROR_IO_PENDING) {
+		return err
+	}
+	p.pending[&op.ov] = op
+	return nil
+}
+func (p *iocp) finishConnect(fd int, id uint64) error {
+	if err := windows.Setsockopt(windows.Handle(fd), windows.SOL_SOCKET, windows.SO_UPDATE_CONNECT_CONTEXT, nil, 0); err != nil {
 		return err
 	}
 	return p.armRead(fd, id)
@@ -93,7 +127,7 @@ func (p *iocp) wait(dst []event, d time.Duration) (int, error) {
 		p.completeWrite(op.writer, int(n), err)
 		return 0, nil
 	}
-	dst[0] = event{id: op.id, read: true, err: err}
+	dst[0] = event{id: op.id, read: !op.connect, write: op.connect, err: err}
 	return 1, nil
 }
 

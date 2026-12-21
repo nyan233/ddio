@@ -22,10 +22,9 @@ type (
 )
 
 const (
-	ipv4        = unix.AF_INET
-	ipv6        = unix.AF_INET6
-	connected   = unix.EISCONN
-	interrupted = unix.EINTR
+	ipv4      = unix.AF_INET
+	ipv6      = unix.AF_INET6
+	connected = unix.EISCONN
 )
 
 func localAddr(fd int) (Addr, error) { return unix.Getsockname(fd) }

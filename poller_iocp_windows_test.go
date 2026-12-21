@@ -1,6 +1,50 @@
 package ddio
 
-import "testing"
+import (
+	"net"
+	"testing"
+	"time"
+
+	sock "github.com/nyan233/ddio/internal/socket"
+)
+
+func TestIOCPCloseBeforeConnectCompletion(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	family, peer, err := sock.Target(l.Addr().(*net.TCPAddr).AddrPort())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := nativePoller()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	fd, err := sock.TCPSocket(family)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = 42
+	if err := p.connect(fd, id, peer); err != nil {
+		sock.Close(fd)
+		t.Fatal(err)
+	}
+	// The kernel can finish before CancelIoEx. Either way the OVERLAPPED
+	// must remain live until its one completion has been dequeued.
+	p.remove(fd)
+	sock.Close(fd)
+	if n := len(p.(*iocp).pending); n != 1 {
+		t.Fatalf("pending after close = %d, want 1", n)
+	}
+	var events [1]event
+	n, err := p.wait(events[:], 3*time.Second)
+	if err != nil || n != 1 || events[0].id != id || events[0].read || len(p.(*iocp).pending) != 0 {
+		t.Fatalf("completion n=%d event=%+v err=%v", n, events[0], err)
+	}
+}
 
 func TestWindowsAutoBackend(t *testing.T) {
 	for _, tc := range []struct {
