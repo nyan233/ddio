@@ -27,9 +27,6 @@ type operation struct {
 }
 
 func nativePoller(cfg EngineConfig) (poller, error) {
-	if cfg.Backend == Auto && cfg.Handler.OnRead != nil {
-		return newPoll()
-	}
 	if cfg.Backend != Auto && cfg.Backend != IOCP {
 		return nil, ErrBackendUnavailable
 	}

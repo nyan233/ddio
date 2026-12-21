@@ -1,15 +1,46 @@
 # 本地 TCP C1M
 
-从仓库根目录执行。容量测试仅在 Linux 下启用，需同时指定 `c1m` 构建标签和 `DDIO_C1M`。GitHub Actions 不运行这些测试。
+从仓库根目录执行。Linux 和 Windows 均需同时指定 `c1m` 构建标签和 `DDIO_C1M`。GitHub Actions 不运行这些测试。
 
 | 模式 | 连接数 | 每秒活跃数 | 空闲 | 固定活跃集 | 轮换 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `smoke` | 2,000 | 500 | 1 秒 | 2 轮 | 1 遍 |
+| `sample` | 由 `DDIO_CONNECTIONS` 指定 | 5,000 | 30 秒 | 30 轮 | 1 遍 |
 | `full` | 1,000,000 | 5,000 | 300 秒 | 600 轮 | 2 遍 |
 
-服务端和客户端是两个进程。服务端用 4 个 Reactor 和 epoll LT，客户端分批连接同机回环地址。完整版使用 128 个监听端口，分散源端口占用。每轮约一秒，每条活跃连接错峰发送 64 B 并核对连接序号、轮次和完整回显。两次轮换共 400 轮，覆盖全部连接。测试结束时核对关闭回调总数和剩余连接数。
+服务端和客户端是两个进程。服务端用 4 个 Reactor，默认用 `OnData` 回显。设置 `DDIO_C1M_READ=OnRead` 可改测自读回调，每次从共享池借一块 16 KiB 缓冲。两种模式都检查自动选择的后端在 Linux 上为 epoll，在 Windows 上为 IOCP。
+
+`sample` 的目标数须为 5,000 的倍数，最多 1,000,000。`sample` 和 `full` 使用 128 个监听端口。每轮约一秒，每条活跃连接错峰发送 64 B 并核对连接序号、轮次和完整回显。每遍轮换覆盖全部连接。结束时核对关闭回调总数和剩余连接数。
 
 容量测试和命令行示例都显式关闭两端的 TCP 保活。百万连接在相近时刻发出保活探测会给回环接收队列带来额外压力。这里仅测量空闲连接和指定活跃集的业务流量。实际部署若关闭保活，需另行考虑失联检测。
+
+## Windows
+
+在 PowerShell 中先做小规模测试。原生客户端显式绑定多个 `127.x.x.x` 回环地址和 20000–44999 范围内的源端口，跳过占用或受限端口。
+
+```powershell
+$env:DDIO_C1M = 'smoke'
+$env:DDIO_C1M_READ = 'OnRead'
+go test -tags=c1m -run '^TestC1M$' -count=1 -v -timeout=1m ./example/capacity
+```
+
+也可在默认的 WSL 2 发行版中单独启动 Linux 压测客户端。下例使用 WSL 的 NAT 网络，Windows 服务端仅监听 WSL 虚拟网卡的私有 IPv4 地址。客户端需要 `prlimit`，文件描述符硬上限需容纳全部连接和额外的 256 个描述符。请先确认 WSL 连接跟踪、虚拟网络及整机内存有足够余量。测试程序不会改动系统设置。
+
+```powershell
+$client = Join-Path $env:TEMP ('ddio-load-' + [guid]::NewGuid().ToString('N') + '.test')
+$env:GOOS = 'linux'
+go test -tags=c1m -c -o $client ./example/capacity
+$env:GOOS = 'windows'
+$env:DDIO_WSL_CLIENT = wsl.exe --exec wslpath -u $client
+$env:DDIO_C1M = 'sample'
+$env:DDIO_C1M_READ = 'OnRead'
+$env:DDIO_CONNECTIONS = '100000'
+go test -tags=c1m -run '^TestC1M$' -count=1 -v -timeout=40m ./example/capacity
+```
+
+清空 `DDIO_WSL_CLIENT` 即可切回原生回环。选择 `full` 时使用固定的百万连接验收参数。Windows 测试会检查可用物理内存和剩余提交额度。任一低于 2 GiB 时终止。`sample` 在建连阶段低于 2.5 GiB 时会尝试按已建立的完整活跃组继续采样，未达到目标仍判失败。
+
+如果连续建连时出现超时，可设置 `$env:DDIO_C1M_HALF_IDLE = '300'`，让客户端在建立一半连接后空闲 300 秒，再继续建连。默认不暂停。暂停期间仍检查连接数和进程内存，CPU 日志中的 `first-ramp`、`halfway-idle` 和 `ramp` 分别记录前半程建连、中途空闲和后半程建连。
 
 ## Linux
 
@@ -46,4 +77,8 @@ limactl stop ddio-load
 
 ## 判定
 
-`C1M_READY` 表示完成建连。以最终的 `C1M_RESULT` 和测试退出码为准。完整版应有 5,000,000 次正确回显，测试期间无提前关闭或引擎错误。服务端用 `/proc/self/status` 的 `VmHWM` 和 `smaps_rollup` 的 `Rss` 记录建连至回到空闲期间的峰值，取两者最大值，必须 ≤ 1,000,000,000 字节。预算包含 Go 运行时和实际驻留的映射页，排除客户端进程与内核套接字。`worst_round_p99` 取各轮客户端往返 P99 的最大值。慢读和积压单独由根模块测试覆盖。
+`C1M_READY` 记录进入空闲阶段时的连接数。以最终的 `C1M_RESULT` 和测试退出码为准。完整版应有 5,000,000 次正确回显，测试期间无提前关闭或引擎错误。`worst_round_p99` 取各轮客户端往返 P99 的最大值。慢读和积压单独由根模块测试覆盖。
+
+服务端从建连到恢复空闲的驻留内存峰值需 ≤ 1,000,000,000 字节。预算包含 Go 运行时和实际驻留的映射页，排除客户端进程与内核套接字。Linux 取 `/proc/self/status` 的 `VmHWM` 和 `smaps_rollup` 的 `Rss` 两者最大值。Windows 通过 [GetProcessMemoryInfo](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex) 记录当前和峰值工作集，另报私有提交量 `private_bytes`。
+
+`CPU phase` 按建连、空闲、固定活跃和轮换活跃四个阶段统计服务端进程的用户态与内核态 CPU 时间。Linux 使用 `getrusage`，Windows 使用 [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes)。`cores` 为该阶段 CPU 时间除以实际经过时间，`machine_pct` 为平均占用核数除以逻辑 CPU 数再乘以 100。

@@ -8,8 +8,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// A zero-length receive notifies the reactor without lending its shared
-// buffer to the OS. The callback consumes the actual bytes synchronously.
+// A zero-length receive leaves all bytes in the socket for OnRead or
+// OnData. Rearming after a partial read notifies us of the remaining bytes.
 func (p *iocp) armRead(fd int, id uint64) error {
 	op := &operation{id: id}
 	var b windows.WSABuf

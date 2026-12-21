@@ -94,7 +94,7 @@ func report(e *ddio.Engine) {
 }
 
 func runClient(targets []string, total, active, rounds int, idle time.Duration) {
-	conns := make([]net.Conn, total)
+	conns := make([]echoConn, total)
 	dialer := net.Dialer{Timeout: 5 * time.Second, KeepAlive: -1}
 	for i := range conns {
 		c, err := dialer.Dial("tcp", targets[i%len(targets)])
@@ -122,8 +122,13 @@ func runClient(targets []string, total, active, rounds int, idle time.Duration) 
 	}
 }
 
+type echoConn interface {
+	io.ReadWriteCloser
+	SetDeadline(time.Time) error
+}
+
 // echoRound staggers one checked 64-byte request per active socket over a second.
-func echoRound(conns []net.Conn, offset, round int) time.Duration {
+func echoRound(conns []echoConn, offset, round int) time.Duration {
 	start := time.Now()
 	results := make(chan time.Duration, len(conns))
 	for i := 0; i < len(conns); i++ {
@@ -134,9 +139,11 @@ func echoRound(conns []net.Conn, offset, round int) time.Duration {
 			binary.BigEndian.PutUint64(send[:], uint64(index))
 			binary.BigEndian.PutUint64(send[8:], uint64(round))
 			t := time.Now()
-			c.SetDeadline(t.Add(5 * time.Second))
-			if _, err := c.Write(send[:]); err != nil {
+			if err := c.SetDeadline(t.Add(5 * time.Second)); err != nil {
 				log.Fatal(err)
+			}
+			if n, err := c.Write(send[:]); err != nil || n != len(send) {
+				log.Fatalf("write at %d: %d bytes, %v", index, n, err)
 			}
 			if _, err := io.ReadFull(c, recv[:]); err != nil || !bytes.Equal(send[:], recv[:]) {
 				log.Fatalf("echo at %d: %v", index, err)

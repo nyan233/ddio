@@ -230,15 +230,15 @@ Linux 上，`MADV_DONTNEED` 可用于释放冷页并保留地址映射，`MADV_F
 | --- | --- | --- |
 | Linux、Android | epoll LT | 普通连接接入时 ADD 一次，持续监听读。仅在需要切换写监听时 MOD。用注册元数据区分监听和连接，不能依赖 `EPOLLET`。可回退到 poll |
 | macOS、iOS、已适配的 BSD | kqueue | `EVFILT_READ` 与 `EVFILT_WRITE` 分别维护，读过滤器持续有效，写过滤器按需启停。可回退到 poll |
-| Windows | IOCP | 建议每个 Reactor 关联独立完成端口并串行消费。需要真正的读就绪语义时可选择 WSAPoll |
+| Windows | IOCP | 每个 Reactor 关联独立完成端口并串行消费。显式选择 `Poll` 时使用 WSAPoll |
 | 其他具有 poll 支持的平台 | poll | 每个 Reactor 复用连续的描述符数组和位置索引。无可用实现时返回明确的不支持错误 |
 
 - **选择时机**。编译时按平台纳入可用实现。启动时 `Auto` 优先选择满足所需能力的原生后端。回退只针对实现缺失或能力不支持。资源耗尽、权限或配置错误直接返回。允许显式选择 poll 以运行同一套测试。显式指定不可用后端时返回错误，记录最终后端及回退原因。
 - **就绪通知**。读写可同时就绪，后端与派发器都要保留组合标志。LT 允许本轮少读，后续仍能继续。可写条件长期成立时禁止空队列持续监听写。ET 不进入首版默认路径。参见 [epoll(7)](https://man7.org/linux/man-pages/man7/epoll.7.html)、[kqueue(2)](https://man.freebsd.org/cgi/man.cgi?query=kqueue&sektion=2) 和 [poll(2)](https://man7.org/linux/man-pages/man2/poll.2.html)。
-- **完成通知**。IOCP 关联连接后，通过完成标识定位连接与操作。异步收发必须持有独立有效的在途存储直至完成，取消期间也不能提前归还。调用者的 `p` 和同步回调的共享读缓冲都不能直接留给在途操作。按连接保持发送顺序，将未完成数据纳入预算。首版建议在 `OnRead` 无预读约束无法满足时，自动选择 [WSAPoll](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsapoll)。IOCP 原生读写另做实现与验收。参见 [端口关联](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-createiocompletionport) 和 [WSASend](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsasend)。
+- **完成通知**。Windows 的 `OnRead` 和 `OnData` 默认都使用 IOCP。[零长度 WSARecv](../sys_iocp.go) 只负责通知，字节留在套接字中供回调读取。回调结束后重新提交接收，即使只读了一部分也能继续收到通知。异步发送按连接保持顺序，在途数据计入积压预算，取消后仍需等完成通知才能归还缓冲。显式指定 `Poll` 可使用 [WSAPoll](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsapoll)。参见 [端口关联](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-createiocompletionport) 和 [WSASend](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsasend)。
 - **适配范围**。除 Poller 外，还要覆盖 Listener、Socket 读写与关闭、唤醒和页管理。Go 的 [构建约束](https://pkg.go.dev/cmd/go#hdr-Build_constraints) 允许 Android 匹配 Linux，iOS 匹配 Darwin。交叉编译只能证明源码可构建，平台声明需要原生运行测试。
 
-[epoll](../poller_epoll.go)、[kqueue](../poller_kqueue.go) 和 [poll](../poller.go) 已通过回环测试。[IOCP](../poller_iocp.go) 和 [WSAPoll](../poller_windows.go) 已实现并通过交叉编译，仍需 Windows 原生验收。
+[epoll](../poller_epoll.go)、[kqueue](../poller_kqueue.go)、[poll](../poller.go)、[IOCP](../poller_iocp.go) 和 [WSAPoll](../poller_windows.go) 均有原生回环测试，实测范围见[预览版记录](preview.md)。
 
 ## 7. 旧接口迁移与 LittleRPC 接入
 

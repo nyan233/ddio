@@ -45,6 +45,7 @@ func main() {
 ```
 
 - `NewEngine` 直接启动监听。省略 `MultiAddr` 可创建客户端，使用 `Dial(ctx, addr)` 或 `DialWithSession(ctx, addr, state)` 建连。Unix 下可用 `Attach` 接管已有 TCP 连接。
+- Windows 上 `OnRead` 和 `OnData` 默认都使用 IOCP。可通过 `EngineConfig{Backend: ddio.Poll}` 显式选择 WSAPoll。自动选择时，若系统不支持 IOCP，会回退到 WSAPoll。
 - Unix 上接受和拨出的 TCP 连接沿用 Go 的默认保活策略。设置 `EngineConfig.DisableKeepAlive` 可关闭这些连接的 TCP 保活，适用于业务已有心跳或需要测量纯空闲连接的场景。`Attach` 保留原连接设置。Windows 原生套接字默认关闭保活。
 - `OnRead` 优先。回调中自行调用非阻塞 `Read`，暂时无数据会返回 `EAGAIN`。仅配置 `OnData` 时，同一 Reactor 复用一块缓冲，跨回调保留数据必须复制。应用负责分帧。
 - `Write` 可并发调用。成功返回后可立即复用输入，未发送的后缀由库持有。达到积压上限会关闭该连接并返回 `ErrWriteBufferFull`。关闭会丢弃待发数据。
