@@ -1,12 +1,41 @@
 package ddio
 
 import (
+	"bytes"
+	"io"
 	"net"
 	"testing"
 	"time"
 
 	sock "github.com/nyan233/ddio/internal/socket"
+	"golang.org/x/sys/windows"
 )
+
+func TestIOCPCopyFromFile(t *testing.T) {
+	e, c, peer := transferPair(t, IOCP)
+	f := openTestFile(t)
+	const count = 2*flushBudget + 19
+	want := make([]byte, count)
+	if _, err := f.ReadAt(want, 17); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(17, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.CopyFrom(io.LimitReader(f, count)); n != count || err != nil {
+		t.Fatal(n, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, count)
+	if _, err := io.ReadFull(peer, got); err != nil || !bytes.Equal(got, want) {
+		t.Fatal("file range mismatch", err)
+	}
+	if windows.RtlGetVersion().ProductType != 1 && e.Stats().MappedBytes != 0 {
+		t.Fatal("expected TransmitFile on Windows Server", e.Stats())
+	}
+}
 
 func TestIOCPCloseBeforeConnectCompletion(t *testing.T) {
 	l, err := net.Listen("tcp4", "127.0.0.1:0")

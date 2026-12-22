@@ -4,7 +4,18 @@ package ddio
 
 import "os"
 
+// A completion backend can hold a file range in the queue and submit it
+// asynchronously when it reaches the head. Other backends use pool runs.
+type fileTransmitter interface {
+	openRange(file *os.File, offset int64) transferSource
+}
+
 func (c *TCPConn) sendFileLocked(file *os.File, offset int64, count int) (int, error) {
+	if p, ok := c.r.p.(fileTransmitter); ok {
+		if source := p.openRange(file, offset); source != nil {
+			return c.writeSegmentLocked(&segment{end: count, source: source})
+		}
+	}
 	sent := 0
 	for sent < count {
 		size := count - sent

@@ -119,7 +119,7 @@ func (p *iocp) wait(dst []event, d time.Duration) (int, error) {
 		return 0, errors.New("ddio: unknown completion")
 	}
 	if op.retired != nil {
-		op.writer.r.pool.release(op.retired)
+		op.writer.releaseSegment(op.retired)
 		return 0, nil
 	}
 	if op.writer != nil {
@@ -142,6 +142,9 @@ func (p *iocp) completeWrite(c *TCPConn, n int, err error) {
 	}
 	if err == nil && n == 0 {
 		err = io.ErrNoProgress
+		if c.head.source != nil {
+			err = io.ErrUnexpectedEOF
+		}
 	}
 	if err != nil {
 		c.failLocked(err)
@@ -177,8 +180,13 @@ func (p *iocp) setWrite(c *TCPConn, on bool) error {
 	}
 	op := &operation{id: c.id, writer: c}
 	head := c.head
-	b := windows.WSABuf{Len: uint32(head.end - head.start), Buf: &head.buf[head.start]}
-	err := windows.WSASend(windows.Handle(c.fd), &b, 1, nil, 0, &op.ov, nil)
+	var err error
+	if file, ok := head.source.(*transmitRange); ok {
+		err = file.submit(windows.Handle(c.fd), head, &op.ov)
+	} else {
+		b := windows.WSABuf{Len: uint32(head.end - head.start), Buf: &head.buf[head.start]}
+		err = windows.WSASend(windows.Handle(c.fd), &b, 1, nil, 0, &op.ov, nil)
+	}
 	if err != nil && !errors.Is(err, windows.ERROR_IO_PENDING) {
 		return err
 	}
