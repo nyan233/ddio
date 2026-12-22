@@ -38,7 +38,8 @@ func TestTCPKeepAlive(t *testing.T) {
 					t.Fatalf("dialed=%t fcntl(%d)=%#x, want flag %#x: %v", c == dialed, cmd, flags, flag, err)
 				}
 			}
-			if n, err := unix.GetsockoptInt(c.fd, unix.IPPROTO_TCP, unix.TCP_NODELAY); n != 1 || err != nil {
+			// Darwin can return a flag value such as 4 for enabled TCP_NODELAY.
+			if n, err := unix.GetsockoptInt(c.fd, unix.IPPROTO_TCP, unix.TCP_NODELAY); err != nil || n == 0 {
 				t.Errorf("dialed=%t TCP_NODELAY=%d: %v", c == dialed, n, err)
 			}
 			got, err := unix.GetsockoptInt(c.fd, unix.SOL_SOCKET, unix.SO_KEEPALIVE)
