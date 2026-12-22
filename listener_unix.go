@@ -14,16 +14,34 @@ import (
 
 // Only the listening fd uses Go's poller, so Close wakes an idle accept
 // without a polling timeout or a dedicated OS thread per listener.
-type tcpListener struct {
+type listener struct {
 	file *os.File
 	raw  syscall.RawConn
 	addr netip.AddrPort
+	unix *unixBinding
 	cfg  *EngineConfig
 }
 
-func (l *tcpListener) Close() error { return l.file.Close() }
+func (l *listener) Addr() net.Addr {
+	if l.unix != nil {
+		return unixAddr(l.unix.name)
+	}
+	return net.TCPAddrFromAddrPort(l.addr)
+}
 
-func (cfg *EngineConfig) listenTCP(addr string) (*tcpListener, error) {
+func (l *listener) Close() error {
+	if err := l.file.Close(); err != nil {
+		return err
+	}
+	if l.unix != nil {
+		if err := l.unix.unlink(); err != nil {
+			return &net.OpError{Op: "close", Net: "unix", Addr: l.Addr(), Err: err}
+		}
+	}
+	return nil
+}
+
+func (cfg *EngineConfig) listenTCP(addr string) (*listener, error) {
 	a, err := net.ResolveTCPAddr("tcp", addr)
 	if err != nil {
 		return nil, &net.OpError{Op: "listen", Net: "tcp", Err: err}
@@ -46,7 +64,7 @@ func (cfg *EngineConfig) listenTCP(addr string) (*tcpListener, error) {
 	return l, nil
 }
 
-func (cfg *EngineConfig) bindTCP(target netip.AddrPort) (*tcpListener, error) {
+func (cfg *EngineConfig) bindTCP(target netip.AddrPort) (*listener, error) {
 	family, sa, err := sock.Target(target)
 	if err != nil {
 		return nil, err
@@ -74,16 +92,20 @@ func (cfg *EngineConfig) bindTCP(target netip.AddrPort) (*tcpListener, error) {
 		unix.Close(fd)
 		return nil, err
 	}
-	file := os.NewFile(uintptr(fd), "tcp-listener")
+	return cfg.newListener(fd, sock.AddrPort(sa), nil)
+}
+
+func (cfg *EngineConfig) newListener(fd int, addr netip.AddrPort, binding *unixBinding) (*listener, error) {
+	file := os.NewFile(uintptr(fd), "ddio-listener")
 	raw, err := file.SyscallConn()
 	if err != nil {
 		file.Close()
 		return nil, err
 	}
-	return &tcpListener{file: file, raw: raw, addr: sock.AddrPort(sa), cfg: cfg}, nil
+	return &listener{file: file, raw: raw, addr: addr, unix: binding, cfg: cfg}, nil
 }
 
-func (l *tcpListener) accept() (socket, error) {
+func (l *listener) accept() (socket, error) {
 	var fd int
 	var peer unix.Sockaddr
 	var err error
@@ -98,7 +120,8 @@ func (l *tcpListener) accept() (socket, error) {
 		return socket{}, waitErr
 	}
 	if err != nil {
-		return socket{}, &net.OpError{Op: "accept", Net: "tcp", Addr: l.Addr(), Err: err}
+		addr := l.Addr()
+		return socket{}, &net.OpError{Op: "accept", Net: addr.Network(), Addr: addr, Err: err}
 	}
 	return l.cfg.connected(fd, peer)
 }

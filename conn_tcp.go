@@ -4,14 +4,16 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"syscall"
 
 	sock "github.com/nyan233/ddio/internal/socket"
 )
 
-// TCPConn remains valid through OnClose. The mutex guards descriptor lifetime,
-// FIFO order, session and requested deadlines. No callback runs under it.
+// TCPConn implements Conn for both TCP and Unix streams. It remains valid
+// through OnClose. The mutex guards descriptor lifetime, FIFO order,
+// session and requested deadlines. No callback runs under it.
 type TCPConn struct {
 	socket
 	r          *reactor
@@ -28,9 +30,22 @@ type TCPConn struct {
 	inFlight, opened, finished bool
 }
 
-func (c *TCPConn) ID() uint64           { return c.id }
-func (c *TCPConn) LocalAddr() net.Addr  { return net.TCPAddrFromAddrPort(c.local) }
-func (c *TCPConn) RemoteAddr() net.Addr { return net.TCPAddrFromAddrPort(c.remote) }
+func (c *TCPConn) ID() uint64 { return c.id }
+
+func (c *TCPConn) LocalAddr() net.Addr {
+	if c.names != nil {
+		return unixAddr(c.names.local)
+	}
+	return net.TCPAddrFromAddrPort(netip.AddrPortFrom(c.localIP, c.localPort))
+}
+
+func (c *TCPConn) RemoteAddr() net.Addr {
+	if c.names != nil {
+		return unixAddr(c.names.remote)
+	}
+	return net.TCPAddrFromAddrPort(netip.AddrPortFrom(c.remoteIP, c.remotePort))
+}
+
 func (c *TCPConn) SetSession(v any) {
 	c.mu.Lock()
 	if !c.finished {

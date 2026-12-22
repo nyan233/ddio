@@ -47,13 +47,10 @@ func AddrPort(sa Addr) netip.AddrPort {
 	return netip.AddrPortFrom(ip, uint16(v.Port))
 }
 
-func Endpoints(fd int, peer Addr) (local, remote netip.AddrPort, err error) {
-	sa, err := localAddr(fd)
+func Endpoints(fd int, peer Addr) (local, remote Addr, err error) {
+	local, err = localAddr(fd)
 	if err == nil && peer == nil {
 		peer, err = peerAddr(fd)
 	}
-	if err != nil {
-		return local, remote, err
-	}
-	return AddrPort(sa), AddrPort(peer), nil
+	return local, peer, err
 }

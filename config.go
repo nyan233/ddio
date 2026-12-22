@@ -19,7 +19,7 @@ const (
 // EngineConfig uses defaults for zero values. Without MultiAddr the engine
 // can still dial outbound connections.
 type EngineConfig struct {
-	MultiAddr          []string
+	MultiAddr          []string // host:port, tcp://host:port, or unix:///path/to/socket
 	Handler            Handler
 	Backend            Backend
 	Reactors           int           // zero uses runtime.GOMAXPROCS(0) at engine creation

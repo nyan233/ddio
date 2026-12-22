@@ -32,7 +32,7 @@ func (r *reactor) openConn(c *TCPConn, stop bool, err error) {
 			c.mu.Unlock()
 			return
 		}
-		err = dialError(c.remote, err)
+		err = d.dialError(err)
 	default:
 		if err == nil {
 			err = r.p.finishConnect(c.fd, c.id)
@@ -45,7 +45,7 @@ func (r *reactor) openConn(c *TCPConn, stop bool, err error) {
 			err = r.e.cfg.configure(&c.socket, nil)
 		}
 		if err != nil {
-			err = dialError(c.remote, err)
+			err = d.dialError(err)
 		}
 	}
 

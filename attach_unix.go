@@ -42,5 +42,7 @@ func detachSocket(conn *net.TCPConn) (socket, error) {
 		unix.Close(fd)
 		return socket{}, err
 	}
-	return socket{fd: fd, local: conn.LocalAddr().(*net.TCPAddr).AddrPort(), remote: conn.RemoteAddr().(*net.TCPAddr).AddrPort()}, nil
+	s := socket{fd: fd}
+	s.setTCPAddrs(conn.LocalAddr().(*net.TCPAddr).AddrPort(), conn.RemoteAddr().(*net.TCPAddr).AddrPort())
+	return s, nil
 }

@@ -8,6 +8,24 @@ import (
 	"time"
 )
 
+// A Unix path is literal, including '?' and ':'. Do not run it through the
+// historical TCP weight parser or the DNS resolver.
+func streamAddress(addr string) (network, address string, err error) {
+	switch {
+	case strings.HasPrefix(addr, "unix://"):
+		addr = strings.TrimPrefix(addr, "unix://")
+	case strings.HasPrefix(addr, "/"), strings.HasPrefix(addr, "@"):
+		// Allow reusing a bound UnixAddr.String() directly.
+	default:
+		address, err = tcpAddress(addr)
+		return "tcp", address, err
+	}
+	if addr == "" || strings.IndexByte(addr, 0) >= 0 {
+		return "", "", &net.AddrError{Err: "invalid Unix socket name", Addr: addr}
+	}
+	return "unix", addr, nil
+}
+
 // Accept plain host:port and the historical tcp://host:port?level=N form.
 // Listener weights no longer multiply the reactor count.
 func tcpAddress(addr string) (string, error) {

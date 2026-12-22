@@ -3,6 +3,7 @@ package ddio
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -12,6 +13,11 @@ import (
 	sock "github.com/nyan233/ddio/internal/socket"
 	"golang.org/x/sys/unix"
 )
+
+func TestUnixAbstract(t *testing.T) {
+	name := fmt.Sprintf("@ddio-%d-%d", os.Getpid(), time.Now().UnixNano())
+	checkUnixStream(t, name)
+}
 
 func saturatedListener(t *testing.T) string {
 	t.Helper()

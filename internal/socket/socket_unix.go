@@ -16,10 +16,14 @@ func WouldBlock(err error) bool {
 }
 
 type (
-	Addr  = unix.Sockaddr
-	inet4 = unix.SockaddrInet4
-	inet6 = unix.SockaddrInet6
+	Addr     = unix.Sockaddr
+	UnixAddr = unix.SockaddrUnix
+	inet4    = unix.SockaddrInet4
+	inet6    = unix.SockaddrInet6
 )
+
+func TCPSocket(family int) (int, error) { return streamSocket(family, unix.IPPROTO_TCP) }
+func UnixSocket() (int, error)          { return streamSocket(unix.AF_UNIX, 0) }
 
 const (
 	ipv4      = unix.AF_INET

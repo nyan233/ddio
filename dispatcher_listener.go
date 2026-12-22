@@ -9,11 +9,24 @@ import (
 	sock "github.com/nyan233/ddio/internal/socket"
 )
 
-func (l *tcpListener) Addr() net.Addr { return net.TCPAddrFromAddrPort(l.addr) }
-
 type socket struct {
-	fd            int
-	local, remote netip.AddrPort
+	fd int
+	// Group the ports to avoid padding each AddrPort. Only Unix streams
+	// allocate path storage, keeping the per-TCP-connection footprint flat.
+	localIP, remoteIP     netip.Addr
+	localPort, remotePort uint16
+	names                 *unixNames
+}
+
+type unixNames struct{ local, remote string }
+
+func (s *socket) setTCPAddrs(local, remote netip.AddrPort) {
+	s.localIP, s.remoteIP = local.Addr(), remote.Addr()
+	s.localPort, s.remotePort = local.Port(), remote.Port()
+}
+
+func unixAddr(name string) *net.UnixAddr {
+	return &net.UnixAddr{Net: "unix", Name: name}
 }
 
 func (cfg *EngineConfig) connected(fd int, peer sock.Addr) (socket, error) {
@@ -30,12 +43,16 @@ func (cfg *EngineConfig) configure(s *socket, peer sock.Addr) error {
 	if err != nil {
 		return err
 	}
-	s.local, s.remote = local, remote
+	if a, ok := local.(*sock.UnixAddr); ok {
+		s.names = &unixNames{local: a.Name, remote: remote.(*sock.UnixAddr).Name}
+		return nil
+	}
+	s.setTCPAddrs(sock.AddrPort(local), sock.AddrPort(remote))
 	sock.ConfigureTCP(s.fd, cfg.DisableKeepAlive)
 	return nil
 }
 
-func (e *Engine) acceptLoop(l *tcpListener) {
+func (e *Engine) acceptLoop(l *listener) {
 	defer e.workers.Done()
 	for {
 		s, err := l.accept()

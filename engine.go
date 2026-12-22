@@ -15,7 +15,7 @@ type Engine struct {
 	cancel    context.CancelFunc
 	pool      *globalPool
 	loops     []*reactor
-	listeners []*tcpListener
+	listeners []*listener
 	next      atomic.Uint64
 	balanceMu sync.Mutex
 	lookupMu  sync.Mutex // serialize starting DNS workers with shutdown
@@ -67,11 +67,16 @@ func (e *Engine) init() error {
 		e.loops = append(e.loops, r)
 	}
 	for _, addr := range e.cfg.MultiAddr {
-		a, err := tcpAddress(addr)
+		network, a, err := streamAddress(addr)
 		if err != nil {
 			return err
 		}
-		l, err := e.cfg.listenTCP(a)
+		var l *listener
+		if network == "unix" {
+			l, err = e.cfg.listenUnix(a)
+		} else {
+			l, err = e.cfg.listenTCP(a)
+		}
 		if err != nil {
 			return err
 		}
@@ -106,7 +111,9 @@ func (e *Engine) stop(err error) {
 		e.cancel()
 		e.lookupMu.Unlock()
 		for _, l := range e.listeners {
-			l.Close()
+			if closeErr := l.Close(); closeErr != nil && e.err == nil {
+				e.err = closeErr
+			}
 		}
 		for _, r := range e.loops {
 			r.stop()

@@ -55,9 +55,10 @@ func WouldBlock(err error) bool {
 }
 
 type (
-	Addr  = windows.Sockaddr
-	inet4 = windows.SockaddrInet4
-	inet6 = windows.SockaddrInet6
+	Addr     = windows.Sockaddr
+	UnixAddr = windows.SockaddrUnix
+	inet4    = windows.SockaddrInet4
+	inet6    = windows.SockaddrInet6
 )
 
 const (

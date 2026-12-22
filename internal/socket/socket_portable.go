@@ -10,9 +10,9 @@ import (
 
 // Keep fork/exec out of the window between creating a descriptor and
 // marking it close-on-exec. The listening socket is already nonblocking.
-func TCPSocket(family int) (int, error) {
+func streamSocket(family, protocol int) (int, error) {
 	syscall.ForkLock.RLock()
-	fd, err := unix.Socket(family, unix.SOCK_STREAM, unix.IPPROTO_TCP)
+	fd, err := unix.Socket(family, unix.SOCK_STREAM, protocol)
 	return finishSocket(fd, err)
 }
 

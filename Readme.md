@@ -1,6 +1,6 @@
 # ddio
 
-ddio 是一个面向 TCP 长连接的 Go 事件库。应用可以在可读时使用自己的 Reader，也可以直接接收字节切片。连接固定归属一个 Reactor，业务 goroutine 可以在读回调结束后继续写响应。
+ddio 是一个支持 TCP 和 Unix 域流式套接字的 Go 事件库。应用可以在可读时使用自己的 Reader，也可以直接接收字节切片。连接固定归属一个 Reactor，业务 goroutine 可以在读回调结束后继续写响应。
 
 本分支是重构预览版，连接与事件接口有不兼容变更。详细约定见[重构设计与验收标准](docs/refactor.md)，实测范围和待验证项见[预览版记录](docs/preview.md)。
 
@@ -52,6 +52,39 @@ func main() {
 - `Write` 可并发调用。成功返回后可立即复用输入，未发送的后缀由库持有。达到积压上限会关闭该连接并返回 `ErrWriteBufferFull`。关闭会丢弃待发数据。
 - 同一条连接的回调串行执行。耗时业务移交给工作线程。回调内可调用 `Conn.Close` 或 `Engine.Stop`，在循环外使用 `Engine.Wait` 或 `Engine.Close` 等待退出。
 - 通过 `Engine.Stats()` 查看连接数、排队字节、直写次数、映射容量等。使用 `Engine.Trim()` 回收整组空闲页。
+
+## Unix 域套接字
+
+Unix 系统上可以把 TCP 和 Unix 地址放在同一个 `MultiAddr` 中，共用 Reactor、回调和写队列。以下示例假设应用已经创建了自己的运行目录。
+
+```go
+const endpoint = "unix:///run/myapp/ddio.sock"
+
+server, err := ddio.NewEngine(ddio.EngineConfig{
+    MultiAddr: []string{"127.0.0.1:9000", endpoint},
+    Handler: ddio.Handler{OnData: func(c ddio.Conn, p []byte) {
+        if _, err := c.Write(p); err != nil {
+            log.Print(err)
+        }
+    }},
+})
+if err != nil {
+    log.Fatal(err)
+}
+defer server.Close()
+
+// client 为已配置读回调的客户端 Engine。
+conn, err := client.Dial(ctx, endpoint)
+if err != nil {
+    log.Fatal(err)
+}
+defer conn.Close()
+```
+
+- 监听和四种拨号方法都接受 `unix:///绝对路径`、裸绝对路径和 `unix://相对路径`。路径按字面值处理。Linux 和 Android 还可用 `unix://@name` 或 `@name` 访问抽象地址，不产生文件。
+- `Addrs()`、`LocalAddr()` 和 `RemoteAddr()` 对 Unix 连接返回独立的 `*net.UnixAddr` 快照。可用 `addr.Network() == "unix"` 判断连接类型。
+- 文件路径已存在时绑定失败。引擎关闭或启动回滚时会核对文件身份，仅清理自己创建且未被替换的 socket 节点。请使用应用独占的目录。进程异常退出后可能需要自行处理残留节点。
+- 当前支持 `SOCK_STREAM`。Windows 后端暂不支持 Unix 域套接字。TCP 保活和 `TCP_NODELAY` 仅对 TCP 生效。
 
 ## 客户端拨号
 
