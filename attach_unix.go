@@ -43,6 +43,6 @@ func detachSocket(conn *net.TCPConn) (socket, error) {
 		return socket{}, err
 	}
 	s := socket{fd: fd}
-	s.setTCPAddrs(conn.LocalAddr().(*net.TCPAddr).AddrPort(), conn.RemoteAddr().(*net.TCPAddr).AddrPort())
+	s.setIPAddrs(conn.LocalAddr().(*net.TCPAddr).AddrPort(), conn.RemoteAddr().(*net.TCPAddr).AddrPort())
 	return s, nil
 }

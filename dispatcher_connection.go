@@ -16,6 +16,7 @@ type reactor struct {
 	pool    *localPool
 	pipe    splicePipe
 	readBuf []byte
+	packets sock.PacketReader
 	conns   map[uint64]*TCPConn
 	timers  timerHeap
 	send    func(int, [][]byte) (int, error) // optional syscall substitute for deterministic short writes
@@ -71,6 +72,10 @@ func (r *reactor) run() {
 			for _, c := range r.conns {
 				r.syncConn(c, true)
 			}
+			// Closed connections can outlive the engine. Release the shared
+			// receive buffers even when a caller retains a connection.
+			r.packets = sock.PacketReader{}
+			r.readBuf = nil
 			return
 		}
 		delay := r.timeout()
@@ -104,7 +109,7 @@ func (r *reactor) run() {
 			if ev.read {
 				r.read(c)
 				if armer != nil && !c.isClosing() {
-					if err := armer.armRead(c.fd, c.id); err != nil {
+					if err := armer.armRead(c.fd, c.id, c.udp() != nil); err != nil {
 						c.terminate(err)
 					}
 				}
@@ -116,10 +121,21 @@ func (r *reactor) run() {
 	}
 }
 
+func (r *reactor) addRead(c *TCPConn) error {
+	if a, ok := r.p.(readArmer); ok && c.udp() != nil {
+		return a.addPacket(c.fd, c.id)
+	}
+	return r.p.add(c.fd, c.id)
+}
+
 func (r *reactor) read(c *TCPConn) {
 	h := r.e.cfg.Handler
 	if h.OnRead != nil {
-		h.OnRead(c)
+		h.OnRead(c.publicConn())
+		return
+	}
+	if u := c.udp(); u != nil {
+		r.readPacket(u)
 		return
 	}
 	n, _ := c.Read(r.readBuf)
@@ -165,7 +181,7 @@ func (r *reactor) syncConn(c *TCPConn, stop bool) {
 		c.finished = true
 		c.mu.Unlock()
 		if onClose := r.e.cfg.Handler.OnClose; onClose != nil {
-			onClose(c, cause)
+			onClose(c.publicConn(), cause)
 		}
 		c.mu.Lock()
 		c.session = nil

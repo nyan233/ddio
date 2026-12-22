@@ -13,15 +13,17 @@ func (r *reactor) openConn(c *TCPConn, stop bool, err error) {
 	}
 	d := c.dial
 	outbound := d != nil && d.peer != nil
-	registered := outbound && r.conns[c.id] == c
+	registered := r.conns[c.id] == c
 	switch {
 	case stop || r.e.ctx.Err() != nil:
 		err = ErrEngineClosed
 	case d != nil && d.ctx.Err() != nil:
 		err = d.ctx.Err()
 	case !outbound:
-		err = r.p.add(c.fd, c.id)
-		registered = err == nil
+		if !registered {
+			err = r.addRead(c)
+			registered = err == nil
+		}
 	case !registered:
 		if err = r.p.connect(c.fd, c.id, d.peer); err == nil {
 			r.conns[c.id] = c
@@ -83,13 +85,13 @@ func (r *reactor) openConn(c *TCPConn, stop bool, err error) {
 	c.mu.Unlock()
 
 	if onOpen := r.e.cfg.Handler.OnOpen; onOpen != nil {
-		onOpen(c)
+		onOpen(c.publicConn())
 	}
 	if d != nil {
 		if c.isClosing() {
 			d.done(nil, ErrConnClosed)
 		} else {
-			d.done(c, nil)
+			d.done(c.publicConn(), nil)
 		}
 	}
 }

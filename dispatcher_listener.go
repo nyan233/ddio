@@ -11,16 +11,33 @@ import (
 
 type socket struct {
 	fd int
-	// Group the ports to avoid padding each AddrPort. Only Unix streams
-	// allocate path storage, keeping the per-TCP-connection footprint flat.
+	// Group the ports to avoid padding each AddrPort. Only Unix and UDP
+	// allocate additional state, keeping the per-TCP-connection footprint flat.
 	localIP, remoteIP     netip.Addr
 	localPort, remotePort uint16
-	names                 *unixNames
+	extra                 *socketExtra
 }
 
-type unixNames struct{ local, remote string }
+type socketExtra struct {
+	local, remote string // Unix paths
+	udp           *UDPConn
+}
 
-func (s *socket) setTCPAddrs(local, remote netip.AddrPort) {
+func (c *TCPConn) udp() *UDPConn {
+	if c.extra == nil {
+		return nil
+	}
+	return c.extra.udp
+}
+
+func (c *TCPConn) publicConn() Conn {
+	if u := c.udp(); u != nil {
+		return u
+	}
+	return c
+}
+
+func (s *socket) setIPAddrs(local, remote netip.AddrPort) {
 	s.localIP, s.remoteIP = local.Addr(), remote.Addr()
 	s.localPort, s.remotePort = local.Port(), remote.Port()
 }
@@ -44,10 +61,10 @@ func (cfg *EngineConfig) configure(s *socket, peer sock.Addr) error {
 		return err
 	}
 	if a, ok := local.(*sock.UnixAddr); ok {
-		s.names = &unixNames{local: a.Name, remote: remote.(*sock.UnixAddr).Name}
+		s.extra = &socketExtra{local: a.Name, remote: remote.(*sock.UnixAddr).Name}
 		return nil
 	}
-	s.setTCPAddrs(sock.AddrPort(local), sock.AddrPort(remote))
+	s.setIPAddrs(sock.AddrPort(local), sock.AddrPort(remote))
 	sock.ConfigureTCP(s.fd, cfg.DisableKeepAlive)
 	return nil
 }
@@ -80,6 +97,18 @@ func (e *Engine) acceptLoop(l *listener) {
 }
 
 func (e *Engine) register(s socket, session any, dial *dialAttempt) error {
+	c, err := e.newConn(s, session, dial)
+	if err != nil {
+		return err
+	}
+	if !c.r.enqueue(c) {
+		sock.Close(s.fd)
+		return ErrEngineClosed
+	}
+	return nil
+}
+
+func (e *Engine) newConn(s socket, session any, dial *dialAttempt) (*TCPConn, error) {
 	id := e.next.Add(1)
 	target := int((id - 1) % uint64(len(e.loops)))
 	if b := e.cfg.Balance; b != nil {
@@ -88,14 +117,13 @@ func (e *Engine) register(s socket, session any, dial *dialAttempt) error {
 		e.balanceMu.Unlock()
 		if target < 0 || target >= len(e.loops) {
 			sock.Close(s.fd)
-			return ErrInvalidTarget
+			return nil, ErrInvalidTarget
 		}
 	}
 	r := e.loops[target]
 	c := &TCPConn{socket: s, r: r, id: id, session: session, dial: dial, dirty: true}
-	if !r.enqueue(c) {
-		sock.Close(s.fd)
-		return ErrEngineClosed
+	if u := c.udp(); u != nil {
+		u.c = c
 	}
-	return nil
+	return c, nil
 }

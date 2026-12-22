@@ -52,11 +52,8 @@ func (cfg *EngineConfig) listenTCP(addr string) (*listener, error) {
 		target = netip.AddrPortFrom(netip.IPv6Unspecified(), target.Port())
 	}
 	l, err := cfg.bindTCP(target)
-	if wildcard {
-		switch err {
-		case unix.EAFNOSUPPORT, unix.EPROTONOSUPPORT, unix.EADDRNOTAVAIL, unix.ENOPROTOOPT, unix.EINVAL:
-			l, err = cfg.bindTCP(netip.AddrPortFrom(netip.IPv4Unspecified(), target.Port()))
-		}
+	if wildcard && sock.FamilyUnavailable(err) {
+		l, err = cfg.bindTCP(netip.AddrPortFrom(netip.IPv4Unspecified(), target.Port()))
 	}
 	if err != nil {
 		return nil, &net.OpError{Op: "listen", Net: "tcp", Addr: a, Err: err}

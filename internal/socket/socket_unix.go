@@ -25,8 +25,10 @@ type (
 	inet6    = unix.SockaddrInet6
 )
 
-func TCPSocket(family int) (int, error) { return streamSocket(family, unix.IPPROTO_TCP) }
-func UnixSocket() (int, error)          { return streamSocket(unix.AF_UNIX, 0) }
+func TCPSocket(family int) (int, error) {
+	return openSocket(family, unix.SOCK_STREAM, unix.IPPROTO_TCP)
+}
+func UnixSocket() (int, error) { return openSocket(unix.AF_UNIX, unix.SOCK_STREAM, 0) }
 
 const (
 	ipv4      = unix.AF_INET

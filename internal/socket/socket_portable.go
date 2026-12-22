@@ -10,9 +10,9 @@ import (
 
 // Keep fork/exec out of the window between creating a descriptor and
 // marking it close-on-exec. The listening socket is already nonblocking.
-func streamSocket(family, protocol int) (int, error) {
+func openSocket(family, kind, protocol int) (int, error) {
 	syscall.ForkLock.RLock()
-	fd, err := unix.Socket(family, unix.SOCK_STREAM, protocol)
+	fd, err := unix.Socket(family, kind, protocol)
 	return finishSocket(fd, err)
 }
 

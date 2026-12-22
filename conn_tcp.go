@@ -33,15 +33,15 @@ type TCPConn struct {
 func (c *TCPConn) ID() uint64 { return c.id }
 
 func (c *TCPConn) LocalAddr() net.Addr {
-	if c.names != nil {
-		return unixAddr(c.names.local)
+	if c.extra != nil {
+		return unixAddr(c.extra.local)
 	}
 	return net.TCPAddrFromAddrPort(netip.AddrPortFrom(c.localIP, c.localPort))
 }
 
 func (c *TCPConn) RemoteAddr() net.Addr {
-	if c.names != nil {
-		return unixAddr(c.names.remote)
+	if c.extra != nil {
+		return unixAddr(c.extra.remote)
 	}
 	return net.TCPAddrFromAddrPort(netip.AddrPortFrom(c.remoteIP, c.remotePort))
 }

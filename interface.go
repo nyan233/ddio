@@ -7,6 +7,8 @@ import (
 
 // Handler is shared by all reactors. Callbacks must not block the reactor.
 // OnRead takes precedence over OnData. OnData borrows bytes until it returns.
+// A UDP listener opens once per socket. OnRead can use net.PacketConn.
+// Each UDP OnData receives one datagram and a Conn that replies to its sender.
 type Handler struct {
 	OnOpen  func(Conn)
 	OnRead  func(Conn)
@@ -17,9 +19,12 @@ type Handler struct {
 // Conn has net.Conn's method set, but Read is nonblocking and should be
 // called by OnRead only. Write accepts bytes for transmission. Close drops
 // unsent data. An expired deadline terminates the connection.
+// UDPConn also implements net.PacketConn. Its CopyFrom and CopyTo methods
+// return syscall.EOPNOTSUPP because these operations require streams.
 type Conn interface {
 	net.Conn
-	// SendMsg writes the concatenation of parts in one FIFO operation.
+	// SendMsg writes the concatenation of parts in one FIFO operation
+	// on a stream or as a single UDP datagram.
 	// As with Write, the caller can reuse all parts on return.
 	SendMsg(parts ...[]byte) (int, error)
 	// CopyFrom sends src to this connection. Files advance from their

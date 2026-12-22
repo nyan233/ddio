@@ -3,7 +3,8 @@ package ddio
 import "sync/atomic"
 
 // Stats is a point-in-time snapshot. MappedBytes includes reclaimed address
-// ranges and is not the resident set size.
+// ranges and is not the resident set size. Connections counts each open
+// stream and each UDP socket, regardless of how many peers send datagrams.
 type Stats struct {
 	DirectWrites, BufferedWrites uint64
 	Connections                  int64

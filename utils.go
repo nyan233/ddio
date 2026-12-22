@@ -10,13 +10,20 @@ import (
 
 // A Unix path is literal, including '?' and ':'. Do not run it through the
 // historical TCP weight parser or the DNS resolver.
-func streamAddress(addr string) (network, address string, err error) {
+func parseAddress(addr string) (network, address string, err error) {
 	switch {
 	case strings.HasPrefix(addr, "unix://"):
 		addr = strings.TrimPrefix(addr, "unix://")
 	case strings.HasPrefix(addr, "/"), strings.HasPrefix(addr, "@"):
 		// Allow reusing a bound UnixAddr.String() directly.
 	default:
+		if scheme, target, ok := strings.Cut(addr, "://"); ok {
+			switch scheme {
+			case "udp", "udp4", "udp6":
+				_, _, err = net.SplitHostPort(target)
+				return scheme, target, err
+			}
+		}
 		address, err = tcpAddress(addr)
 		return "tcp", address, err
 	}

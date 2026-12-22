@@ -7,11 +7,11 @@ import (
 	"strconv"
 )
 
-// Target converts a TCP endpoint to its platform socket address.
+// Target converts an IP endpoint to its platform socket address.
 func Target(a netip.AddrPort) (int, Addr, error) {
 	ip := a.Addr().Unmap()
 	if !ip.IsValid() {
-		return 0, nil, net.InvalidAddrError("missing TCP address")
+		return 0, nil, net.InvalidAddrError("missing IP address")
 	}
 	if ip.Is4() {
 		return ipv4, &inet4{Port: int(a.Port()), Addr: ip.As4()}, nil

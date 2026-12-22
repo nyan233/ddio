@@ -11,8 +11,9 @@ import (
 	sock "github.com/nyan233/ddio/internal/socket"
 )
 
-// Dial accepts the same TCP and Unix stream addresses as EngineConfig.MultiAddr.
+// Dial accepts the same addresses as EngineConfig.MultiAddr.
 // It waits for the reactor to establish the connection and run OnOpen.
+// A UDP dial sets the default peer without verifying its reachability.
 // Use DialAsync inside callbacks on this engine.
 func (e *Engine) Dial(ctx context.Context, address string) (Conn, error) {
 	return e.DialWithSession(ctx, address, nil)
@@ -25,7 +26,7 @@ func (e *Engine) DialWithSession(ctx context.Context, address string, session an
 	})
 }
 
-// DialAsync submits a stream dial without waiting for DNS or the handshake.
+// DialAsync submits a dial without waiting for DNS or the handshake.
 // A non-nil return means the request was rejected and done will not run.
 // Otherwise done runs exactly once, with either (conn, nil) after OnOpen
 // and before the first read, or (nil, err). Like Handler, done must not block.
@@ -39,7 +40,7 @@ func (e *Engine) DialAsyncWithSession(ctx context.Context, address string, sessi
 	if done == nil {
 		return errors.New("ddio: dial callback required")
 	}
-	network, addr, err := streamAddress(address)
+	network, addr, err := parseAddress(address)
 	if err != nil {
 		return err
 	}
@@ -52,8 +53,12 @@ func (e *Engine) DialAsyncWithSession(ctx context.Context, address string, sessi
 	if network == "unix" {
 		return e.submitUnixDial(addr, session, &dialAttempt{ctx: ctx, done: done})
 	}
-	if target, err := netip.ParseAddrPort(addr); err == nil && target.Addr() != netip.IPv6Unspecified() {
-		return e.submitDial(target, session, &dialAttempt{ctx: ctx, done: done})
+	if target, err := netip.ParseAddrPort(addr); err == nil && (network != "tcp" || target.Addr() != netip.IPv6Unspecified()) {
+		d := &dialAttempt{ctx: ctx, done: done}
+		if network != "tcp" {
+			return e.submitUDPDial(network, target, session, d)
+		}
+		return e.submitDial(target, session, d)
 	}
 
 	// Name and service resolution can block. Only these requests need a
@@ -64,12 +69,12 @@ func (e *Engine) DialAsyncWithSession(ctx context.Context, address string, sessi
 		return ErrEngineClosed
 	}
 	e.workers.Add(1)
-	go e.resolveDial(ctx, addr, session, done)
+	go e.resolveDial(ctx, network, addr, session, done)
 	return nil
 }
 
-// A dialAttempt is owned by its reactor after submission. An externally
-// attached Unix socket needs the same open notification but has no peer to dial.
+// A dialAttempt is owned by its reactor after submission. Attached sockets
+// and connected UDP sockets need open notification but no stream handshake.
 type dialAttempt struct {
 	ctx  context.Context
 	peer sock.Addr

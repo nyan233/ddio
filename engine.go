@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	sock "github.com/nyan233/ddio/internal/socket"
 )
 
 // Engine owns its listeners and a single bounded set of reactors.
@@ -16,6 +18,7 @@ type Engine struct {
 	pool      *globalPool
 	loops     []*reactor
 	listeners []*listener
+	addrs     []func() net.Addr
 	next      atomic.Uint64
 	balanceMu sync.Mutex
 	lookupMu  sync.Mutex // serialize starting DNS workers with shutdown
@@ -38,6 +41,11 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 			l.Close()
 		}
 		for _, r := range e.loops {
+			// A later bind can fail after earlier UDP sockets were registered.
+			for _, c := range r.conns {
+				r.p.remove(c.fd)
+				sock.Close(c.fd)
+			}
 			r.p.close()
 		}
 		e.pool.close()
@@ -67,29 +75,36 @@ func (e *Engine) init() error {
 		e.loops = append(e.loops, r)
 	}
 	for _, addr := range e.cfg.MultiAddr {
-		network, a, err := streamAddress(addr)
+		network, a, err := parseAddress(addr)
 		if err != nil {
 			return err
 		}
 		var l *listener
-		if network == "unix" {
+		switch network {
+		case "unix":
 			l, err = e.cfg.listenUnix(a)
-		} else {
+		case "tcp":
 			l, err = e.cfg.listenTCP(a)
+		default:
+			if err := e.listenUDP(network, a); err != nil {
+				return err
+			}
+			continue
 		}
 		if err != nil {
 			return err
 		}
 		e.listeners = append(e.listeners, l)
+		e.addrs = append(e.addrs, l.Addr)
 	}
 	return nil
 }
 
 // Addrs returns the bound addresses, including OS-assigned ports.
 func (e *Engine) Addrs() []net.Addr {
-	out := make([]net.Addr, len(e.listeners))
-	for i, l := range e.listeners {
-		out[i] = l.Addr()
+	out := make([]net.Addr, len(e.addrs))
+	for i, addr := range e.addrs {
+		out[i] = addr()
 	}
 	return out
 }

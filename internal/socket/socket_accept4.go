@@ -6,8 +6,8 @@ import "golang.org/x/sys/unix"
 
 const socketFlags = unix.SOCK_NONBLOCK | unix.SOCK_CLOEXEC
 
-func streamSocket(family, protocol int) (int, error) {
-	return unix.Socket(family, unix.SOCK_STREAM|socketFlags, protocol)
+func openSocket(family, kind, protocol int) (int, error) {
+	return unix.Socket(family, kind|socketFlags, protocol)
 }
 
 func Accept(fd int) (int, unix.Sockaddr, error) {

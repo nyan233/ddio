@@ -1,6 +1,6 @@
 # ddio
 
-ddio 是一个支持 TCP 和 Unix 域流式套接字的 Go 事件库。应用可以在可读时使用自己的 Reader，也可以直接接收字节切片。连接固定归属一个 Reactor，业务 goroutine 可以在读回调结束后继续写响应。
+ddio 是一个支持 TCP、UDP 和 Unix 域流式套接字的 Go 事件库。应用可以在可读时使用自己的 Reader，也可以直接接收字节切片。连接固定归属一个 Reactor，业务 goroutine 可以在读回调结束后继续写响应。
 
 本分支是重构预览版，连接与事件接口有不兼容变更。详细约定见[重构设计与验收标准](docs/refactor.md)，实测范围和待验证项见[预览版记录](docs/preview.md)。
 
@@ -48,12 +48,60 @@ func main() {
 - Unix 上，接入和拨号直接把原生非阻塞套接字交给 Reactor，无需复制描述符。仅 `Attach` 接管外部 `*net.TCPConn` 时需要复制描述符并关闭原连接对象，调用后请使用返回的 `Conn`。
 - Windows 上 `OnRead` 和 `OnData` 默认都使用 IOCP。可通过 `EngineConfig{Backend: ddio.Poll}` 显式选择 WSAPoll。自动选择时，若系统不支持 IOCP，会回退到 WSAPoll。
 - Unix 上接入和拨出的 TCP 连接默认开启保活，在系统支持时设置 15 秒空闲时间、15 秒探测间隔和 9 次探测。设置 `EngineConfig.DisableKeepAlive` 可关闭这些连接的 TCP 保活，适用于业务已有心跳或需要测量纯空闲连接的场景。`Attach` 保留原连接设置。Windows 原生套接字默认关闭保活。
-- `OnRead` 优先。回调中自行调用非阻塞 `Read`，暂时无数据会返回 `EAGAIN`。仅配置 `OnData` 时，同一 Reactor 复用一块缓冲，跨回调保留数据必须复制。应用负责分帧。
-- `Write` 可并发调用。成功返回后可立即复用输入，未发送的后缀由库持有。达到积压上限会关闭该连接并返回 `ErrWriteBufferFull`。关闭会丢弃待发数据。
+- `OnRead` 优先。回调中自行调用非阻塞 `Read`，暂时无数据会返回 `EAGAIN`。仅配置 `OnData` 时，同一 Reactor 复用一块缓冲，跨回调保留数据必须复制。TCP 和 Unix 流由应用负责分帧。
+- 流式连接的 `Write` 可并发调用。成功返回后可立即复用输入，未发送的后缀由库持有。达到积压上限会关闭该连接并返回 `ErrWriteBufferFull`。关闭会丢弃待发数据。
 - 同一条连接的回调串行执行。耗时业务移交给工作线程。回调内可调用 `Conn.Close` 或 `Engine.Stop`，在循环外使用 `Engine.Wait` 或 `Engine.Close` 等待退出。
 - 通过 `Engine.Stats()` 查看连接数、排队字节、直写次数、映射容量等。使用 `Engine.Trim()` 回收整组空闲页。
 
-## CopyFrom、CopyTo 和 SendMsg
+## UDP 监听和拨号
+
+`MultiAddr`、`Dial`、`DialWithSession`、`DialAsync` 和 `DialAsyncWithSession` 都接受 `udp://`、`udp4://`、`udp6://`，例如 `udp://:9000`、`udp4://127.0.0.1:9000` 和 `udp6://[::1]:9000`。可以和 TCP、Unix 地址混用。省略协议时仍按 TCP 解析 `host:port`。
+
+下面用同一个 Engine 监听并拨号。通过 Session 区分拨号端和监听端。
+
+```go
+reply := make(chan string, 1)
+engine, err := ddio.NewEngine(ddio.EngineConfig{
+    MultiAddr: []string{"udp4://127.0.0.1:0"},
+    Handler: ddio.Handler{OnData: func(c ddio.Conn, p []byte) {
+        if c.Session() == "client" {
+            reply <- string(p)
+            return
+        }
+        if _, err := c.Write(p); err != nil {
+            log.Printf("reply to %v failed, %v", c.RemoteAddr(), err)
+        }
+    }},
+})
+if err != nil {
+    log.Fatal(err)
+}
+defer engine.Close()
+
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+c, err := engine.DialWithSession(ctx, "udp4://"+engine.Addrs()[0].String(), "client")
+if err != nil {
+    log.Fatal(err)
+}
+if _, err := c.SendMsg([]byte("hello "), []byte("udp")); err != nil {
+    log.Fatal(err)
+}
+select {
+case msg := <-reply:
+    log.Print(msg) // hello udp
+case <-ctx.Done():
+    log.Print(ctx.Err())
+}
+```
+
+- 每个监听地址对应一个 `*ddio.UDPConn`，固定归属一个 Reactor。`OnOpen`、`OnClose` 和 `Stats().Connections` 按 socket 计算。所有发送方共用 ID、Session 和 deadline，**调用 `Close` 会关闭整个监听 socket**。
+- `OnData` 每次收到一条完整报文，包括空报文。首次收包时 Reactor 将共享缓冲区容量扩展到至少 64 KiB。回调中的 `RemoteAddr()`、`Write` 和 `SendMsg` 指向这条报文的发送方，可保留 `c` 异步回复。跨回调使用 `p` 仍需复制。
+- `OnRead` 由应用逐包读取，ddio 不会预先取包。可用 `pc := c.(net.PacketConn)`，通过 `n, from, err := pc.ReadFrom(buf)` 获取来源，再用 `pc.WriteTo(buf[:n], from)` 回复。缓冲区过小时返回已读前缀和 `io.ErrShortBuffer`，报文剩余部分会被丢弃。监听 socket 在 `OnOpen` 和 `OnRead` 中没有默认对端，直接 `Write` 会返回 `EDESTADDRREQ`。
+- UDP 拨号只在本机关联对端，成功时对端可能尚未监听。拨号端使用 `Read`、`Write` 即可收发，调用 `WriteTo` 会返回 `net.ErrWriteToConnected`。
+- 每次 `Write`、`WriteTo` 或 `SendMsg` 只发送一条报文。UDP 直接发送，暂时不可写时返回 `EAGAIN`，报文过大时返回 `EMSGSIZE`。这两种情况都不会关闭 socket。UDP 不使用流式写队列，`CopyFrom` 和 `CopyTo` 返回 `EOPNOTSUPP`。
+
+## 流式连接的 CopyFrom、CopyTo 和 SendMsg
 
 以当前连接为参照，`c.CopyFrom(r)` 从 `io.Reader` 读取并发往对端，`c.CopyTo(w)` 把对端发来的数据写给 `io.Writer`。ddio 根据实际类型和后端选择传输方式。
 
@@ -155,7 +203,7 @@ if err != nil {
 
 - 直接返回错误表示请求未提交，不会执行完成回调。提交成功后，完成回调恰好执行一次。失败时收到 `(nil, err)`。回调应尽快返回。
 - `DialAsyncWithSession(ctx, addr, state, done)` 在 `OnOpen` 前设置 Session。成功时，所属 Reactor 依次调用 `OnOpen`、`done(c, nil)`，之后才处理首个读事件。建连成功后取消 `ctx` 不会关闭连接。
-- Windows 默认由 IOCP 接收 `ConnectEx` 完成通知。Unix 和显式选择的 WSAPoll 使用非阻塞 `connect`，在收到可写或错误事件后检查 `SO_ERROR`。域名解析在 Reactor 外执行。
+- TCP 拨号时，Windows 默认由 IOCP 接收 `ConnectEx` 完成通知。Unix 和显式选择的 WSAPoll 使用非阻塞 `connect`，在收到可写或错误事件后检查 `SO_ERROR`。域名解析在 Reactor 外执行。
 
 ## 从旧版迁移
 
@@ -169,6 +217,8 @@ if err != nil {
 go test ./...
 go test -race ./...
 go test -run '^$' -bench BenchmarkPoolFIFO -benchmem .
+# 逐包发送，每轮发送 1、8 或 32 个 128 字节数据报，等待全部 OnData 回调
+go test -run '^$' -bench '^BenchmarkUDPReceivePerPacket$' -benchmem -count=5 .
 ```
 
 [GitHub Actions](.github/workflows/ci.yml) 在 Linux、macOS 和 Windows 上运行根模块的原生测试和竞态检测，另在 Linux 验证 Go 1.19 兼容性并用 Go 1.25 运行 `go vet`。[TCP C1M 容量测试](example/capacity/README.md) 仅在本地按需运行。

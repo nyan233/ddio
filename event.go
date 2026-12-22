@@ -24,7 +24,10 @@ type poller interface {
 
 // Completion backends rearm after the callback has consumed data. Level-
 // triggered backends need no extra syscall.
-type readArmer interface{ armRead(int, uint64) error }
+type readArmer interface {
+	addPacket(fd int, id uint64) error
+	armRead(fd int, id uint64, packet bool) error
+}
 
 type event struct {
 	id          uint64

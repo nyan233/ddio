@@ -19,17 +19,17 @@ const (
 // EngineConfig uses defaults for zero values. Without MultiAddr the engine
 // can still dial outbound connections.
 type EngineConfig struct {
-	MultiAddr          []string // host:port, tcp://host:port, or unix:///path/to/socket
+	MultiAddr          []string // host:port or tcp://, udp://, udp4://, udp6://, unix:// addresses
 	Handler            Handler
 	Backend            Backend
 	Reactors           int           // zero uses runtime.GOMAXPROCS(0) at engine creation
 	Balance            Balanced      // nil selects round-robin by connection ID
 	DisableKeepAlive   bool          // suppress TCP keepalive on accepted and dialed sockets, not Attach
-	ReadBufferSize     int           // one per reactor, OnData only
-	MaxWriteBufferSize int           // exclusive limit on unsent payload per connection
+	ReadBufferSize     int           // stream OnData size per reactor, UDP can grow the shared buffer to 64 KiB
+	MaxWriteBufferSize int           // exclusive limit on unsent payload per stream
 	PoolSize           int           // maximum mapped data capacity in bytes
 	TrimInterval       time.Duration // reclaim idle spans, negative disables automatic trimming
-	OnError            func(error)   // accept, registration and engine errors
+	OnError            func(error)   // accept, registration, UDP receive and engine errors
 }
 
 func (cfg *EngineConfig) defaults() error {

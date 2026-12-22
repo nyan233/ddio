@@ -96,6 +96,8 @@ func (c *TCPConn) CopyFrom(src io.Reader) (int64, error) {
 		return 0, syscall.EINVAL
 	case *TCPConn:
 		n, err = c.copyConn(r, limit)
+	case *UDPConn:
+		return 0, syscall.EOPNOTSUPP
 	case net.Conn:
 		if limit > relaySize {
 			limit = relaySize
@@ -162,6 +164,8 @@ func (c *TCPConn) CopyTo(dst io.Writer) (int64, error) {
 			return 0, syscall.EINVAL
 		}
 		return w.copyConn(c, relaySize)
+	case *UDPConn:
+		return 0, syscall.EOPNOTSUPP
 	case net.Conn:
 		return c.copyToNet(w)
 	case *os.File:
