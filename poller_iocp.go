@@ -145,9 +145,9 @@ func (p *iocp) wait(dst []event, d time.Duration) (int, error) {
 // reused. Retired sends have already been handled by wait.
 func (p *iocp) completeWrite(c *streamConn, n int, err error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlockAndNotify()
 	c.inFlight = false
-	if c.closing {
+	if c.isClosing() {
 		return
 	}
 	if err == nil && n == 0 {

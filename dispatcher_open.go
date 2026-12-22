@@ -8,7 +8,7 @@ import sock "github.com/nyan233/ddio/internal/socket"
 func (r *reactor) openConn(conn reactorConn, stop bool, err error) {
 	c := conn.base()
 	c.mu.Lock()
-	if c.finished {
+	if c.state.Load() == retired {
 		c.mu.Unlock()
 		return
 	}
@@ -28,7 +28,7 @@ func (r *reactor) openConn(conn reactorConn, stop bool, err error) {
 	case !registered:
 		if err = r.p.connect(c.fd, c.id, d.peer); err == nil {
 			r.conns[c.id] = conn
-			c.dirty = false
+			c.update = synced
 			if d.ctx.Done() != nil {
 				d.stop = onCancel(d.ctx, c.wakeDial)
 			}
@@ -65,16 +65,15 @@ func (r *reactor) openConn(conn reactorConn, stop bool, err error) {
 		}
 		c.dial = nil
 	}
-	c.dirty = false
+	c.update = synced
 	if err != nil {
 		if registered {
 			r.p.remove(c.fd)
 			delete(r.conns, c.id)
 		}
 		sock.Close(c.fd)
-		c.finished = true
-		c.session = nil
 		c.mu.Unlock()
+		c.finish()
 		if d != nil {
 			d.done(nil, err)
 		} else if err != ErrEngineClosed {
@@ -106,7 +105,7 @@ func (r *reactor) openConn(conn reactorConn, stop bool, err error) {
 func (c *connBase) wakeDial() {
 	c.mu.Lock()
 	if c.dial != nil {
-		c.notifyLocked()
+		c.requestSyncLocked()
 	}
-	c.mu.Unlock()
+	c.unlockAndNotify()
 }

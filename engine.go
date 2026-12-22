@@ -69,7 +69,7 @@ func (e *Engine) init() error {
 		if err != nil {
 			return err
 		}
-		r := &reactor{e: e, p: p, pool: &e.pool.locals[i], conns: make(map[uint64]reactorConn)}
+		r := &reactor{e: e, p: p, pool: &e.pool.locals[i], conns: make(map[uint64]reactorConn), drained: make(chan struct{}, 1)}
 		if e.cfg.Handler.OnRead == nil {
 			r.readBuf = make([]byte, e.cfg.ReadBufferSize)
 		}

@@ -33,8 +33,8 @@ func (c *connBase) SetReadDeadline(t time.Time) error  { return c.setDeadline(t,
 func (c *connBase) SetWriteDeadline(t time.Time) error { return c.setDeadline(t, false, true) }
 func (c *connBase) setDeadline(t time.Time, read, write bool) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closing {
+	defer c.unlockAndNotify()
+	if c.isClosing() {
 		return ErrConnClosed
 	}
 	if c.deadlines == nil {
@@ -49,7 +49,7 @@ func (c *connBase) setDeadline(t time.Time, read, write bool) error {
 	if write {
 		c.deadlines.write = t
 	}
-	c.notifyLocked()
+	c.requestSyncLocked()
 	return nil
 }
 
@@ -62,7 +62,7 @@ func (r *reactor) updateTimer(c *connBase) {
 	if due.IsZero() || !d.write.IsZero() && d.write.Before(due) {
 		due = d.write
 	}
-	if due.IsZero() || c.closing {
+	if due.IsZero() || c.isClosing() {
 		if d.index >= 0 {
 			heap.Remove(&r.timers, d.index)
 		}
@@ -90,7 +90,7 @@ func (r *reactor) timeout() time.Duration {
 			c.failLocked(os.ErrDeadlineExceeded)
 			r.updateTimer(c)
 		}
-		c.mu.Unlock()
+		c.unlockAndNotify()
 	}
 	return -1
 }

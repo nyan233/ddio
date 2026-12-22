@@ -148,8 +148,16 @@ func TestBacklogAcrossCallbacks(t *testing.T) {
 					t.Fatal(n, err)
 				}
 			}
-			if e.Stats().QueuedBytes == 0 {
-				t.Fatal("slow peer did not force a backlog")
+			// Early chunks can drain and re-arm while the receive window is
+			// filling. Measure the suffix against the final, armed backlog.
+			limit := time.Now().Add(time.Second)
+			backlog := e.Stats()
+			for backlog.WriteInterestChanges%2 == 0 && time.Now().Before(limit) {
+				time.Sleep(time.Millisecond)
+				backlog = e.Stats()
+			}
+			if backlog.QueuedBytes == 0 || backlog.WriteInterestChanges%2 == 0 {
+				t.Fatalf("slow peer did not force an armed backlog: %+v", backlog)
 			}
 			if n, err := c.Write([]byte("suffix")); err != nil || n != 6 {
 				t.Fatal(n, err)
@@ -161,12 +169,13 @@ func TestBacklogAcrossCallbacks(t *testing.T) {
 			if _, err := io.ReadFull(peer, buf); err != nil || !bytes.Equal(buf, want) {
 				t.Fatal("FIFO", err)
 			}
-			limit := time.Now().Add(time.Second)
-			for e.Stats().WriteInterestChanges < 2 && time.Now().Before(limit) {
+			wantChanges := backlog.WriteInterestChanges + 1
+			limit = time.Now().Add(time.Second)
+			for e.Stats().WriteInterestChanges < wantChanges && time.Now().Before(limit) {
 				time.Sleep(time.Millisecond)
 			}
-			if s := e.Stats(); s.InUseBytes != 0 || s.QueuedBytes != 0 || s.WriteInterestChanges != 2 {
-				t.Fatal(s)
+			if s := e.Stats(); s.InUseBytes != 0 || s.QueuedBytes != 0 || s.WriteInterestChanges != wantChanges {
+				t.Fatalf("expected a single disarm after append, before=%+v after=%+v", backlog, s)
 			}
 			if err := e.Trim(); err != nil {
 				t.Fatal(err)

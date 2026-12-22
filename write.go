@@ -19,7 +19,7 @@ const (
 // The caller may reuse p immediately, even when the socket is backlogged.
 func (c *streamConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlockAndNotify()
 	return c.writeLocked(buffers{part: p}, len(p))
 }
 
@@ -54,12 +54,12 @@ func (c *streamConn) SendMsg(parts ...[]byte) (int, error) {
 	b := buffers{rest: parts}
 	b.advance(0)
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlockAndNotify()
 	return c.writeLocked(b, total)
 }
 
 func (c *streamConn) writeLocked(b buffers, total int) (int, error) {
-	if c.closing {
+	if c.isClosing() {
 		return 0, ErrConnClosed
 	}
 	if total == 0 {
@@ -91,15 +91,15 @@ func (c *streamConn) finishWrite(hadData bool, total, sent int, err error) (int,
 		c.r.buffered.Add(1)
 	}
 	if hadData != (c.pending > 0) {
-		c.notifyLocked()
+		c.requestSyncLocked()
 	}
 	return total, nil
 }
 
 func (c *streamConn) flush() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closing || c.pending == 0 {
+	defer c.unlockAndNotify()
+	if c.isClosing() || c.pending == 0 {
 		return
 	}
 	if _, err := c.sendLocked(&buffers{}, flushBudget); err != nil {
@@ -107,7 +107,7 @@ func (c *streamConn) flush() {
 		return
 	}
 	if c.pending == 0 {
-		c.notifyLocked()
+		c.requestSyncLocked()
 	}
 }
 

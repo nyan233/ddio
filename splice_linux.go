@@ -147,8 +147,8 @@ func (c *streamConn) copyFromNet(src net.Conn, size int) (int64, error) {
 	// deadline. Do not hold the ddio lock or a pipe during that wait.
 	if pollErr := raw.Read(func(fd uintptr) bool {
 		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.closing {
+		defer c.unlockAndNotify()
+		if c.isClosing() {
 			handled, err = true, ErrConnClosed
 			return true
 		}
@@ -190,8 +190,8 @@ func (out *spliceOutput) release() {
 // No pipe or connection lock may cross a wait on a foreign socket.
 func (out *spliceOutput) start(c *streamConn, fd int) (bool, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closing {
+	defer c.unlockAndNotify()
+	if c.isClosing() {
 		return true, ErrConnClosed
 	}
 	p := &c.r.pipe

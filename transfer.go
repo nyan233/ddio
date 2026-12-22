@@ -144,8 +144,8 @@ func (c *streamConn) copyFile(file *os.File, size, limit int64) (int64, error) {
 		return 0, syscall.EINVAL
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closing {
+	defer c.unlockAndNotify()
+	if c.isClosing() {
 		return 0, ErrConnClosed
 	}
 	n, err := c.sendFileLocked(file, offset, int(count))
@@ -258,10 +258,15 @@ func (c *streamConn) copyConn(s *streamConn, count int64) (int64, error) {
 		first, second = second, first
 	}
 	first.mu.Lock()
-	defer first.mu.Unlock()
 	second.mu.Lock()
-	defer second.mu.Unlock()
-	if s.closing || c.closing {
+	defer func() {
+		notifySecond := second.unlockForSync()
+		first.unlockAndNotify()
+		if notifySecond {
+			second.r.enqueue(connCommand{id: second.id})
+		}
+	}()
+	if s.isClosing() || c.isClosing() {
 		return 0, ErrConnClosed
 	}
 	if count > relaySize {

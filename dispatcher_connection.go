@@ -19,6 +19,7 @@ type reactor struct {
 	packets sock.PacketReader
 	conns   map[uint64]reactorConn
 	timers  timerHeap
+	drained chan struct{}                    // a closing connection has no remaining users
 	send    func(int, [][]byte) (int, error) // optional syscall substitute for deterministic short writes
 
 	direct, buffered atomic.Uint64
@@ -26,6 +27,7 @@ type reactor struct {
 	mu      sync.Mutex
 	inbox   []connCommand
 	stopped bool
+	wakes   sync.WaitGroup // registered under mu, drained before poller shutdown
 }
 
 // Only the initial registration carries a concrete socket. Later updates
@@ -36,17 +38,24 @@ type connCommand struct {
 	id  uint64
 }
 
-// At most one pending command per connection. Never acquire a connection
-// lock while holding the inbox lock. Wake only on the empty->nonempty edge.
+// Wake only on the empty-to-nonempty edge. Neither the inbox nor a
+// connection lock may be held across a wake syscall.
 func (r *reactor) enqueue(cmd connCommand) bool {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.stopped {
+		r.mu.Unlock()
 		return false
 	}
 	r.inbox = append(r.inbox, cmd)
-	if len(r.inbox) == 1 {
-		if err := r.p.wake(); err != nil {
+	wake := len(r.inbox) == 1
+	if wake {
+		r.wakes.Add(1)
+	}
+	r.mu.Unlock()
+	if wake {
+		err := r.p.wake()
+		r.wakes.Done()
+		if err != nil {
 			go r.e.stop(err)
 		}
 	}
@@ -56,8 +65,10 @@ func (r *reactor) enqueue(cmd connCommand) bool {
 func (r *reactor) stop() {
 	r.mu.Lock()
 	r.stopped = true
-	r.p.wake()
+	r.wakes.Add(1)
 	r.mu.Unlock()
+	r.p.wake()
+	r.wakes.Done()
 }
 
 func (r *reactor) run() {
@@ -90,6 +101,9 @@ func (r *reactor) run() {
 			// receive buffers even when a caller retains a connection.
 			r.packets = sock.PacketReader{}
 			r.readBuf = nil
+			// Once stopped no producer can register another wake. Drain any
+			// in progress before closing the poller's wake descriptor.
+			r.wakes.Wait()
 			return
 		}
 		delay := r.timeout()
@@ -158,7 +172,10 @@ func (r *reactor) read(c reactorConn) {
 		r.readPacket(u)
 		return
 	}
-	n, _ := c.Read(r.readBuf)
+	// Only this reactor can close the fd, and it cannot retire it mid-read.
+	base := c.base()
+	n, err := sock.Read(base.fd, r.readBuf)
+	n, _ = streamReadResult(n, err, base.terminate)
 	if n > 0 {
 		h.OnData(c, r.readBuf[:n:n])
 	}
@@ -173,25 +190,30 @@ func (r *reactor) syncConn(conn reactorConn, stop bool) {
 		return
 	}
 	c.mu.Lock()
-	if c.finished {
+	if c.state.Load() == retired {
 		c.mu.Unlock()
 		return
 	}
-	if stop && !c.closing {
-		c.closing = true
-		c.cause = ErrEngineClosed
+	if stop && !c.isClosing() {
+		c.closeLocked(ErrEngineClosed)
 	}
 	var stream *streamConn
 	if s, ok := conn.(streamSocket); ok {
 		stream = s.stream()
-		if !c.closing {
+		if !c.isClosing() {
 			stream.syncWrite()
 		}
 	}
 	r.updateTimer(c)
-	c.dirty = false
-	if c.closing {
+	c.update = synced
+	if c.isClosing() {
 		cause := c.cause
+		c.mu.Unlock()
+		// Taking mu above drained writers and transfers. No new I/O can
+		// start. Drain public reads before OnClose.
+		for c.state.Load() != closingBit {
+			<-r.drained
+		}
 		r.p.remove(c.fd)
 		delete(r.conns, c.id)
 		r.pool.global.stats.connections.Add(-1)
@@ -199,14 +221,10 @@ func (r *reactor) syncConn(conn reactorConn, stop bool) {
 		if stream != nil {
 			stream.discard()
 		}
-		c.finished = true
-		c.mu.Unlock()
 		if onClose := r.e.cfg.Handler.OnClose; onClose != nil {
 			onClose(conn, cause)
 		}
-		c.mu.Lock()
-		c.session = nil
-		c.mu.Unlock()
+		c.finish()
 		return
 	}
 	c.mu.Unlock()

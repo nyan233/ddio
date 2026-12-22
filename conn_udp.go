@@ -65,11 +65,10 @@ func (u *UDPConn) ReadFrom(b []byte) (int, net.Addr, error) {
 
 func (u *UDPConn) readFrom(b []byte) (int, netip.AddrPort, error) {
 	c := u.udpSocket
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closing {
+	if !c.beginUse() {
 		return 0, netip.AddrPort{}, ErrConnClosed
 	}
+	defer c.endUse()
 	for {
 		n, from, err := sock.RecvPacket(c.fd, b)
 		if errors.Is(err, syscall.EINTR) {
@@ -114,9 +113,7 @@ func (u *UDPConn) SendMsg(parts ...[]byte) (int, error) {
 
 func (u *UDPConn) send(parts [][]byte, peer netip.AddrPort) (int, error) {
 	c := u.udpSocket
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closing {
+	if c.isClosing() {
 		return 0, ErrConnClosed
 	}
 	var addr sock.Addr
@@ -145,6 +142,13 @@ func (u *UDPConn) send(parts [][]byte, peer netip.AddrPort) (int, error) {
 			n += copy(buf[n:], part)
 		}
 		parts = [][]byte{buf[:n]}
+	}
+	// Address conversion and gathering do not need the descriptor. Recheck
+	// after taking the lock in case close raced with preparation.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.isClosing() {
+		return 0, ErrConnClosed
 	}
 	for {
 		n, err := sock.SendPacket(c.fd, parts, addr)

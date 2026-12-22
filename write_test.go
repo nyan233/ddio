@@ -41,7 +41,7 @@ func scriptedConn(t *testing.T, limit int) (*TCPConn, *kernel, *Engine) {
 	k := &kernel{}
 	r := &reactor{e: e, pool: &e.pool.locals[0], send: k.send}
 	c := newTCPConn(0)
-	c.r, c.dirty = r, true
+	c.r, c.update = r, syncQueued
 	t.Cleanup(func() {
 		c.discard()
 		if err := e.pool.close(); err != nil {

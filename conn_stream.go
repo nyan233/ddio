@@ -27,18 +27,24 @@ func (c *streamConn) stream() *streamConn { return c }
 
 // Read makes one nonblocking read. A temporary lack of data returns EAGAIN.
 func (c *streamConn) Read(p []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closing {
+	if !c.beginUse() {
 		return 0, ErrConnClosed
 	}
 	if len(p) == 0 {
+		c.endUse()
 		return 0, nil
 	}
-	return c.readResultLocked(sock.Read(c.fd, p))
+	n, err := sock.Read(c.fd, p)
+	c.endUse()
+	return streamReadResult(n, err, c.terminate)
 }
 
+// Transfers already hold the source lock for the duration of the read.
 func (c *streamConn) readResultLocked(n int, err error) (int, error) {
+	return streamReadResult(n, err, c.failLocked)
+}
+
+func streamReadResult(n int, err error, fail func(error)) (int, error) {
 	if n < 0 {
 		n = 0
 	}
@@ -46,7 +52,7 @@ func (c *streamConn) readResultLocked(n int, err error) (int, error) {
 		err = io.EOF
 	}
 	if err != nil && !sock.WouldBlock(err) && !errors.Is(err, syscall.EINTR) {
-		c.failLocked(err)
+		fail(err)
 	}
 	return n, err
 }
