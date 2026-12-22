@@ -53,6 +53,51 @@ func main() {
 - 同一条连接的回调串行执行。耗时业务移交给工作线程。回调内可调用 `Conn.Close` 或 `Engine.Stop`，在循环外使用 `Engine.Wait` 或 `Engine.Close` 等待退出。
 - 通过 `Engine.Stats()` 查看连接数、排队字节、直写次数、映射容量等。使用 `Engine.Trim()` 回收整组空闲页。
 
+## CopyFrom、CopyTo 和 SendMsg
+
+以当前连接为参照，`c.CopyFrom(r)` 从 `io.Reader` 读取并发往对端，`c.CopyTo(w)` 把对端发来的数据写给 `io.Writer`。ddio 根据实际类型和后端选择传输方式。
+
+| 用法 | 语义 | 数据路径 |
+| --- | --- | --- |
+| `c.CopyFrom(file)` | 从普通文件的当前游标发送至文件末尾，游标随已接受的字节数推进 | Linux、macOS、FreeBSD 和 DragonFly BSD 优先使用 `sendfile`。Windows Server 的 IOCP 优先使用 `TransmitFile`。其他情况分块读取发送 |
+| `src.CopyTo(dst)` 或 `dst.CopyFrom(src)` | 在 `src` 的 `OnRead` 里转发到另一条 ddio 连接 | Linux 优先用 `splice`。管道忙、目标有积压或平台不支持时，直接读入目标写队列的内存段 |
+| `c.CopyFrom(other)` 或 `c.CopyTo(other)` | 与外部 `net.Conn` 转发一轮，最多读取 64 KiB，允许短读 | Linux 上的 `*net.TCPConn` 和流式 `*net.UnixConn` 优先用 `splice`。其他平台及包装连接使用原有的 `Read`、`Write` |
+| `c.CopyTo(file)` | 从当前连接接收数据并写入文件 | Linux 优先用 `splice`，其他情况用缓冲区中转 |
+| `c.SendMsg(header, body, trailer)` | 一次提交多段 `[]byte`，返回后即可复用输入 | Unix 用 `sendmsg`，Windows 用 `WSASend`，省去应用层拼包。只复制未发完的后缀。未启用 Linux `MSG_ZEROCOPY` |
+
+发送文件区间可以组合 `Seek` 和 `io.LimitReader`，仍能使用文件传输优化。
+
+```go
+func sendRange(c ddio.Conn, f *os.File, offset, count int64) (int64, error) {
+    if _, err := f.Seek(offset, io.SeekStart); err != nil {
+        return 0, err
+    }
+    return c.CopyFrom(io.LimitReader(f, count))
+}
+```
+
+- 文件可在 `CopyFrom` 返回后关闭。对端读完前请保持发送区间的内容不变。请勿并发移动同一文件游标。
+- 发往 ddio 连接的数据与 `Write` 共用 FIFO 队列。成功表示 ddio 已接收数据。立即 `Close` 会丢弃积压。排队的文件和管道字节都计入 `MaxWriteBufferSize`，默认 16 MiB。大文件请分段并控制在途数据量，达到上限会关闭连接。
+- 普通 `Reader` 按 `io.Copy` 语义复制至 EOF 或出错，分多次写入时其他并发写可能穿插。磁盘 I/O 和调用方提供的 `Reader`、`Writer` 都可能阻塞，耗时操作应移出 Reactor。
+- 以 ddio 连接为输入时，每次最多读取 64 KiB，允许短读。暂时无数据返回 `EAGAIN`，等下一次 `OnRead` 即可。读到 `io.EOF` 时 ddio 关闭源连接。
+- 外部 `net.Conn` 的所有权、关闭和超时设置由调用方管理。外部读写可能等到 deadline，避免在 Reactor 上等待慢连接。TLS、`net.Pipe` 和自定义包装器沿用自身读写逻辑。可用 `c.CopyFrom(io.LimitReader(other, n))` 限制单轮读取量。
+- 从连接转发到 ddio 时返回源端已消费的字节数，即使目标写入失败也不能重读。向外部连接或普通 `Writer` 转发时返回实际写入量。短写且未报告错误时返回 `io.ErrShortWrite`。写入失败后，源端已读出的数据无法回退。
+
+下面的回调用于单向转发。源连接只交给一个读取者。
+
+```go
+func relay(dst ddio.Conn) func(ddio.Conn) {
+    return func(src ddio.Conn) {
+        n, err := src.CopyTo(dst)
+        if err == nil || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EINTR) || errors.Is(err, io.EOF) {
+            return
+        }
+        log.Printf("relay stopped after consuming %d bytes this round, err=%v", n, err)
+        src.Close()
+    }
+}
+```
+
 ## Unix 域套接字
 
 Unix 系统上可以把 TCP 和 Unix 地址放在同一个 `MultiAddr` 中，共用 Reactor、回调和写队列。以下示例假设应用已经创建了自己的运行目录。
@@ -114,6 +159,7 @@ if err != nil {
 
 ## 从旧版迁移
 
+- 自行实现 `ddio.Conn` 的适配器和测试替身需要补上 `CopyFrom`、`CopyTo` 和 `SendMsg`。转发时直接传入 ddio 返回的连接，以便选择平台支持的优化路径。
 - 默认轮询时将 `EngineConfig.Balance` 留空。`RoundBalanced` 和 `Balanced.Name()` 已移除，自定义均衡器只需实现 `Target(reactors, fd int) int`。
 - 旧的 `ddio/container` 包、`MemoryPool`、`NewBufferPool` 和常量 `DEFAULT_BLOCK`、`DEFAULT_POOL_SIZE` 已移除。引擎自行管理写队列，通过 `EngineConfig.PoolSize` 限制容量。应用独立使用的缓冲区需自行管理。
 

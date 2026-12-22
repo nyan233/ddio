@@ -77,6 +77,9 @@ type Conn interface {
     ID() uint64
     Read(p []byte) (int, error)
     Write(p []byte) (int, error)
+    SendMsg(parts ...[]byte) (int, error)
+    CopyFrom(src io.Reader) (int64, error)
+    CopyTo(dst io.Writer) (int64, error)
     Close() error
     LocalAddr() net.Addr
     RemoteAddr() net.Addr
@@ -184,6 +187,17 @@ Open ── 首次关闭请求 ──> Closing ── 资源回收完成 ──>
 1. 串行确定第一次关闭的原因，立即拒绝新 I/O，停止后续发送。重复关闭不重复释放。回调内调用 `Close` 不等待自身返回，也不依赖下一次网络事件。
 2. 唤醒所属 Reactor，撤销事件与定时任务，使旧注册代次失效。与正在读写的操作协调后关闭句柄，丢弃待发队列。所有被系统异步操作引用的段保留到完成或取消已确认。
 3. 同一连接先结束在执行的回调，再在锁外派发唯一一次 `OnClose(conn, cause)`。应用可在此清理 Session。之后解绑会话，回收最后的引用。建议主动关闭原因用 `nil`，对端读尽用 `io.EOF`，错误保留原始原因。
+
+### 4.5 文件区间、管道与分散写
+
+普通内存段、文件区间和管道按提交顺序排队。每个段只持有一种数据源。`QueuedBytes` 统计所有段的未发字节，`InUseBytes` 只统计内存池借出的容量。发送、拒绝入队和丢弃时都要释放相应资源。空闲连接无需预分配管道、文件描述符或额外读写缓冲。
+
+- `SendMsg` 跳过空切片，每次系统调用最多使用 16 个向量，历史内存段优先。遇到文件或管道必须先停止收集向量，等该段写完再继续。短写时按已发送的字节数推进向量游标，只复制剩余后缀。应用可立即复用原切片，因此这里没有开启需要异步完成通知的 `MSG_ZEROCOPY`。
+- `c.CopyFrom(file)` 从当前文件游标发送，支持用 `io.LimitReader` 指定长度。文件游标按已接受的字节数前进。排队的文件区间记录独立偏移，调用方可在返回后关闭文件。Unix 原生路径通过 `SyscallConn.Control` 保证预写期间描述符有效，只有排队时才复制描述符。一次预写和每轮异步发送各有 256 KiB 的预算。
+- Windows Server 的 IOCP 使用独立文件句柄，文件段到达队头时提交 `TransmitFile`。取消或关闭连接后，等在途操作的完成通知到达再释放句柄。Windows 桌面版、WSAPoll 和无法独立打开句柄的情形使用 `ReadAt` 填充内存段。
+- `src.CopyTo(dst)` 和 `dst.CopyFrom(src)` 在两条 ddio 连接之间共用转发路径。按描述符顺序锁住两个连接，避免双向同时转发时互相等待。一次最多读取 64 KiB。Linux 上每个 Reactor 按需保留一对非阻塞管道描述符。管道未排空时由目标队列持有，其他转发可使用内存池。排空后复用管道，丢弃时关闭仍有残留数据的管道。源端 EOF 只关闭源连接。即使目标发送失败，已从源端取出的字节也计入返回值。
+- 外部 `net.Conn` 也只读取一轮。Linux 通过 `SyscallConn` 的 `Read`、`Write` 回调临时使用标准 TCP 和 Unix 流式连接的描述符。外部连接仍由 Go 的网络轮询器管理。目标暂时写满时，把管道内未发的后缀读入临时缓冲，释放管道和 ddio 连接锁，再等待外部连接可写。外部读写沿用调用方的 deadline。即使包装器通过嵌入暴露了 `SyscallConn`，仍调用包装器自己的读写方法，以保留加解密和缓冲行为。
+- Linux 的 `c.CopyTo(file)` 优先通过管道写入普通文件。文件系统或追加模式拒绝 `splice` 时，从管道继续读取余下字节。通用 `CopyTo` 路径只读一轮，在连接锁外调用外部 `Writer`。普通 `Reader` 走 `io.Copy`，每次写入都使用既有的 FIFO 机制。
 
 ## 5. 两级内存池
 
