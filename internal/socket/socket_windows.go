@@ -37,6 +37,9 @@ func Write(fd int, b []byte) (int, error) {
 }
 
 func Writev(fd int, v [][]byte) (int, error) {
+	return SendMsg(fd, v)
+}
+func SendMsg(fd int, v [][]byte) (int, error) {
 	bufs := make([]windows.WSABuf, len(v))
 	var n uint32
 	for i, b := range v {

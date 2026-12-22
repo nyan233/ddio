@@ -10,7 +10,10 @@ import (
 
 func Read(fd int, b []byte) (int, error)  { return unix.Read(fd, b) }
 func Write(fd int, b []byte) (int, error) { return unix.Write(fd, b) }
-func Close(fd int) error                  { return unix.Close(fd) }
+func SendMsg(fd int, v [][]byte) (int, error) {
+	return unix.SendmsgBuffers(fd, v, nil, nil, 0)
+}
+func Close(fd int) error { return unix.Close(fd) }
 func WouldBlock(err error) bool {
 	return errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK)
 }

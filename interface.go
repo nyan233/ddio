@@ -16,6 +16,9 @@ type Handler struct {
 // unsent data. An expired deadline terminates the connection.
 type Conn interface {
 	net.Conn
+	// SendMsg writes the concatenation of parts in one FIFO operation.
+	// As with Write, the caller can reuse all parts on return.
+	SendMsg(parts ...[]byte) (int, error)
 	ID() uint64
 	SetSession(any)
 	Session() any

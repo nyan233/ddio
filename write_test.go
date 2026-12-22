@@ -166,3 +166,56 @@ func TestVectorBudgetPreservesPrefix(t *testing.T) {
 		t.Fatal("skipped older segments at the vector limit")
 	}
 }
+
+func TestSendMsgFIFO(t *testing.T) {
+	c, k, e := scriptedConn(t, 1024)
+	k.steps = []int{-1}
+	if _, err := c.Write([]byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	parts := [][]byte{nil, []byte("head"), {}, []byte("body"), []byte("tail")}
+	k.steps = []int{5, 3, -1}
+	if n, err := c.SendMsg(parts...); err != nil || n != 12 {
+		t.Fatal(n, err)
+	}
+	if k.String() != "oldheadb" || e.Stats().QueuedBytes != 7 || string(parts[1]) != "head" || string(parts[3]) != "body" {
+		t.Fatal(k.String(), e.Stats(), parts)
+	}
+	for _, p := range parts {
+		for i := range p {
+			p[i] = '!'
+		}
+	}
+	c.flush()
+	if k.String() != "oldheadbodytail" || e.Stats().InUseBytes != 0 {
+		t.Fatal(k.String(), e.Stats())
+	}
+}
+
+func TestSendMsgVectorLimit(t *testing.T) {
+	c, k, e := scriptedConn(t, 1024)
+	if n, err := c.SendMsg(nil, nil); n != 0 || err != nil || k.calls != 0 {
+		t.Fatal(n, err, k.calls)
+	}
+	const direct = maxVectors * writeAttempts
+	parts := make([][]byte, direct+3)
+	for i := range parts {
+		parts[i] = []byte{byte(i)}
+	}
+	want := bytes.Join(parts, nil)
+	if n, err := c.SendMsg(parts...); n != len(want) || err != nil || k.calls != writeAttempts ||
+		e.Stats().QueuedBytes != 3 || !bytes.Equal(k.Bytes(), want[:direct]) {
+		t.Fatal(n, err, k.calls, e.Stats())
+	}
+	c.flush()
+	if !bytes.Equal(k.Bytes(), want) {
+		t.Fatal(k.Bytes())
+	}
+	k.steps = []int{1, -1}
+	if n, err := c.SendMsg([]byte("a"), make([]byte, 1024)); n != 1 || !errors.Is(err, ErrWriteBufferFull) {
+		t.Fatal(n, err)
+	}
+	if _, err := c.SendMsg(); !errors.Is(err, ErrConnClosed) {
+		t.Fatal(err)
+	}
+}

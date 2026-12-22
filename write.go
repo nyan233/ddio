@@ -3,6 +3,7 @@ package ddio
 import (
 	"errors"
 	"io"
+	"math"
 	"syscall"
 
 	sock "github.com/nyan233/ddio/internal/socket"
@@ -19,29 +20,72 @@ const (
 func (c *TCPConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.writeLocked(buffers{part: p}, len(p))
+}
+
+// buffers walks a vector without changing the caller's slice headers.
+type buffers struct {
+	part []byte
+	rest [][]byte
+}
+
+func (b *buffers) advance(n int) {
+	for n >= len(b.part) {
+		n -= len(b.part)
+		if len(b.rest) == 0 {
+			b.part = nil
+			return
+		}
+		b.part, b.rest = b.rest[0], b.rest[1:]
+	}
+	b.part = b.part[n:]
+}
+
+// SendMsg gathers nonempty parts directly into a vectored socket write.
+// Only the unsent suffix is copied into the connection's queue.
+func (c *TCPConn) SendMsg(parts ...[]byte) (int, error) {
+	total := 0
+	for _, p := range parts {
+		if len(p) > math.MaxInt-total {
+			return 0, syscall.EINVAL
+		}
+		total += len(p)
+	}
+	b := buffers{rest: parts}
+	b.advance(0)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.writeLocked(b, total)
+}
+
+func (c *TCPConn) writeLocked(b buffers, total int) (int, error) {
 	if c.closing {
 		return 0, ErrConnClosed
 	}
-	if len(p) == 0 {
+	if total == 0 {
 		return 0, nil
 	}
 	hadData := c.pending > 0
 	var sent int
 	var err error
 	if !c.inFlight {
-		sent, err = c.sendLocked(p, 0)
+		sent, err = c.sendLocked(&b, 0)
 	}
-	if err == nil && len(p)-sent >= c.r.e.cfg.MaxWriteBufferSize-c.pending {
+	if err == nil && total-sent >= c.r.e.cfg.MaxWriteBufferSize-c.pending {
 		err = ErrWriteBufferFull
 	}
-	if err == nil && sent < len(p) {
-		err = c.appendLocked(p[sent:])
+	if err == nil && sent < total {
+		err = c.appendLocked(b, total-sent)
 	}
+	return c.finishWrite(hadData, total, sent, err)
+}
+
+func (c *TCPConn) finishWrite(hadData bool, total, sent int, err error) (int, error) {
 	if err != nil {
 		c.failLocked(err)
 		return sent, err
 	}
-	if sent == len(p) {
+	if sent == total {
 		c.r.direct.Add(1)
 	} else {
 		c.r.buffered.Add(1)
@@ -49,7 +93,7 @@ func (c *TCPConn) Write(p []byte) (int, error) {
 	if hadData != (c.pending > 0) {
 		c.notifyLocked()
 	}
-	return len(p), nil
+	return total, nil
 }
 
 func (c *TCPConn) flush() {
@@ -58,7 +102,7 @@ func (c *TCPConn) flush() {
 	if c.closing || c.pending == 0 {
 		return
 	}
-	if _, err := c.sendLocked(nil, flushBudget); err != nil {
+	if _, err := c.sendLocked(&buffers{}, flushBudget); err != nil {
 		c.failLocked(err)
 		return
 	}
@@ -69,15 +113,19 @@ func (c *TCPConn) flush() {
 
 // A positive budget is only used by asynchronous flushes. Both old and new
 // bytes share the same four attempts. Never skip an unsent prefix.
-func (c *TCPConn) sendLocked(p []byte, budget int) (int, error) {
+func (c *TCPConn) sendLocked(b *buffers, budget int) (int, error) {
 	sent := 0
-	for i := 0; i < writeAttempts && (c.pending > 0 || sent < len(p)); i++ {
+	limited := budget > 0
+	for i := 0; i < writeAttempts && (c.pending > 0 || len(b.part) != 0); i++ {
+		if limited && budget == 0 {
+			break
+		}
 		var n int
 		var err error
-		if c.head == nil && c.r.send == nil {
-			n, err = sock.Write(c.fd, p[sent:])
+		if c.head == nil && len(b.rest) == 0 && c.r.send == nil {
+			n, err = sock.Write(c.fd, b.part)
 		} else {
-			n, err = c.vectorWrite(p[sent:], budget)
+			n, err = c.vectorWrite(*b, budget)
 		}
 		if n > 0 {
 			used := n
@@ -87,7 +135,10 @@ func (c *TCPConn) sendLocked(p []byte, budget int) (int, error) {
 			if used > 0 {
 				c.consume(used)
 			}
-			sent += n - used
+			if n > used {
+				b.advance(n - used)
+				sent += n - used
+			}
 			if budget > 0 {
 				budget -= n
 			}
@@ -104,17 +155,15 @@ func (c *TCPConn) sendLocked(p []byte, budget int) (int, error) {
 		if n <= 0 {
 			return sent, io.ErrNoProgress
 		}
-		if len(p) == 0 && budget <= 0 {
-			break
-		}
 	}
 	return sent, nil
 }
 
-func (c *TCPConn) vectorWrite(p []byte, budget int) (int, error) {
+func (c *TCPConn) vectorWrite(data buffers, budget int) (int, error) {
 	var v [maxVectors][]byte
 	count := 0
-	for s := c.head; s != nil && count < len(v); s = s.next {
+	s := c.head
+	for ; s != nil && count < len(v); s = s.next {
 		b := s.buf[s.start:s.end]
 		if budget > 0 && len(b) > budget {
 			b = b[:budget]
@@ -128,9 +177,11 @@ func (c *TCPConn) vectorWrite(p []byte, budget int) (int, error) {
 			}
 		}
 	}
-	if len(p) > 0 && count < len(v) {
-		v[count] = p
+	message := s == nil && len(data.rest) != 0
+	for s == nil && len(data.part) != 0 && count < len(v) {
+		v[count] = data.part
 		count++
+		data.advance(len(data.part))
 	}
 	if c.r.send != nil {
 		// Keep the syscall substitute from forcing the live vector onto the heap.
@@ -140,14 +191,17 @@ func (c *TCPConn) vectorWrite(p []byte, budget int) (int, error) {
 	if count == 1 {
 		return sock.Write(c.fd, v[0])
 	}
+	if message {
+		return sock.SendMsg(c.fd, v[:count])
+	}
 	return sock.Writev(c.fd, v[:count])
 }
 
 // Reserve the suffix before modifying the live queue. On failure the old
 // queue remains intact and the caller closes the connection.
-func (c *TCPConn) appendLocked(p []byte) error {
+func (c *TCPConn) appendLocked(data buffers, size int) error {
 	var first, last *segment
-	need := len(p)
+	need := size
 	if c.tail != nil {
 		need -= len(c.tail.buf) - c.tail.end
 	}
@@ -175,12 +229,15 @@ func (c *TCPConn) appendLocked(p []byte) error {
 	if last != nil {
 		c.tail = last
 	}
-	c.pending += len(p)
-	c.r.pool.global.stats.queued.Add(int64(len(p)))
-	for s := start; len(p) > 0; s = s.next {
-		n := copy(s.buf[s.end:], p)
+	c.pending += size
+	c.r.pool.global.stats.queued.Add(int64(size))
+	for s := start; len(data.part) != 0; {
+		n := copy(s.buf[s.end:], data.part)
 		s.end += n
-		p = p[n:]
+		data.advance(n)
+		if s.end == len(s.buf) {
+			s = s.next
+		}
 	}
 	return nil
 }
