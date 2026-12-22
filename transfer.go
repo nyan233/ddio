@@ -160,7 +160,7 @@ func (c *TCPConn) CopyTo(dst io.Writer) (int64, error) {
 		if w == nil {
 			return 0, syscall.EINVAL
 		}
-		return c.copyToWriter(w)
+		return c.copyToFile(w)
 	}
 	return c.copyToWriter(dst)
 }
@@ -213,7 +213,7 @@ func (c *TCPConn) copyConn(s *TCPConn, count int64) (int64, error) {
 	if count > relaySize {
 		count = relaySize
 	}
-	n, err := c.spliceBufferedLocked(s, int(count))
+	n, err := c.spliceLocked(s, int(count))
 	return int64(n), err
 }
 

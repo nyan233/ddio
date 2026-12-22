@@ -14,6 +14,7 @@ type reactor struct {
 	e       *Engine
 	p       poller
 	pool    *localPool
+	pipe    splicePipe
 	readBuf []byte
 	conns   map[uint64]*TCPConn
 	timers  timerHeap
@@ -53,6 +54,7 @@ func (r *reactor) stop() {
 func (r *reactor) run() {
 	defer r.e.workers.Done()
 	defer r.p.close()
+	defer r.pipe.shutdown()
 	armer, _ := r.p.(readArmer)
 	var events [batchSize]event
 	var work []*TCPConn
