@@ -7,6 +7,52 @@ import (
 	"time"
 )
 
+func TestSessionPointerReuse(t *testing.T) {
+	type parser struct{ offset int }
+	first, second := &parser{1}, &parser{2}
+	const runs = 100
+	conns := make([]TCPConn, runs+1) // AllocsPerRun also performs a warm-up.
+	i := 0
+	if n := testing.AllocsPerRun(runs, func() {
+		c := &conns[i]
+		i++
+		c.SetSession(first)
+		if c.Session() != first {
+			t.Fatal("lost initial parser")
+		}
+		c.SetSession(second)
+		if c.Session() != second {
+			t.Fatal("lost parser")
+		}
+		c.SetSession(nil)
+		if c.Session() != (*parser)(nil) {
+			t.Fatal("reset lost the parser type")
+		}
+	}); n != 0 {
+		t.Fatalf("installing, replacing and clearing parser pointers allocated %g objects", n)
+	}
+}
+
+func TestSessionFixedType(t *testing.T) {
+	c := newTCPConn(0)
+	c.SetSession(nil)
+	if c.Session() != nil {
+		t.Fatal("empty session should have no type")
+	}
+	c.SetSession("one")
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("expected a panic on session type change")
+			}
+		}()
+		c.SetSession(2)
+	}()
+	if c.Session() != "one" {
+		t.Fatal("type mismatch replaced the current session")
+	}
+}
+
 func TestReadAndSessionDuringClose(t *testing.T) {
 	opened := make(chan Conn, 1)
 	closed := make(chan struct{}, 1)
@@ -80,6 +126,34 @@ func stallWrite(t *testing.T, c *TCPConn) func() {
 			t.Error(err)
 		}
 	}
+}
+
+func TestSessionDuringWrite(t *testing.T) {
+	c, _, _ := scriptedConn(t, 1024)
+	c.SetSession([]byte("initial"))
+	resume := stallWrite(t, c)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if got, ok := c.Session().([]byte); !ok || string(got) != "initial" {
+			t.Error("missing initial session")
+		}
+		c.SetSession([]byte("new"))
+		if got, ok := c.Session().([]byte); !ok || string(got) != "new" {
+			t.Error("session replacement failed")
+		}
+		c.SetSession(nil)
+		if got, ok := c.Session().([]byte); !ok || got != nil {
+			t.Error("session was not cleared")
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Error("session access waited for Write")
+	}
+	resume()
+	<-done
 }
 
 func TestReadDuringWrite(t *testing.T) {

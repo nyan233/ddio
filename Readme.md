@@ -52,6 +52,7 @@ func main() {
 - `OnRead` 优先。回调中自行调用非阻塞 `Read`，暂时无数据会返回 `EAGAIN`。仅配置 `OnData` 时，同一 Reactor 复用一块缓冲，跨回调保留数据必须复制。TCP 和 Unix 流由应用负责分帧。
 - 流式连接的 `Write` 可并发调用。成功返回后可立即复用输入，未发送的后缀由库持有。达到积压上限会关闭该连接并返回 `ErrWriteBufferFull`。关闭会丢弃待发数据。
 - 同一条连接的回调串行执行。耗时业务移交给工作线程。回调内可调用 `Conn.Close` 或 `Engine.Stop`，在循环外使用 `Engine.Wait` 或 `Engine.Close` 等待退出。
+- 每条连接的 Session 固定为首次非空写入的具体类型，含拨号时传入的初值。可以在 `OnOpen` 存入 Parser 指针，后续直接读取或替换同类型指针。换类型会触发 `panic`。`SetSession(nil)` 将会话重置为该类型的零值，指针类型请在类型断言后判断是否为 `nil`。
 - 通过 `Engine.Stats()` 查看连接数、排队字节、直写次数、映射容量等。使用 `Engine.Trim()` 回收整组空闲页。
 
 ## UDP 监听和拨号

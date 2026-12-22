@@ -210,7 +210,7 @@ func (r *reactor) syncConn(conn reactorConn, stop bool) {
 		cause := c.cause
 		c.mu.Unlock()
 		// Taking mu above drained writers and transfers. No new I/O can
-		// start. Drain public reads before OnClose.
+		// start. Drain public reads and session stores before OnClose.
 		for c.state.Load() != closingBit {
 			<-r.drained
 		}

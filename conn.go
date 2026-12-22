@@ -1,6 +1,7 @@
 package ddio
 
 import (
+	"reflect"
 	"sync"
 	"sync/atomic"
 )
@@ -14,13 +15,13 @@ type reactorConn interface {
 
 // connBase owns descriptor lifetime and state shared by every protocol.
 // The reactor alone opens and retires descriptors. mu serializes writes,
-// transfers, sessions, deadlines and close requests. Callbacks run without it.
+// transfers, deadline changes and close requests. Callbacks run without it.
 type connBase struct {
 	fd        int
 	r         *reactor
 	id        uint64
 	mu        sync.Mutex
-	session   any
+	session   atomic.Value
 	deadlines *deadlines
 	cause     error
 	dial      *dialAttempt // cleared before OnOpen
@@ -33,21 +34,37 @@ type connBase struct {
 func (c *connBase) base() *connBase { return c }
 func (c *connBase) ID() uint64      { return c.id }
 
-func (c *connBase) SetSession(v any) {
-	c.mu.Lock()
-	if !c.isClosing() {
-		c.session = v
+func (c *connBase) Session() any {
+	v := c.session.Load()
+	if c.state.Load() == retired {
+		return nil
 	}
-	c.mu.Unlock()
+	return v
 }
 
-func (c *connBase) Session() any { c.mu.Lock(); defer c.mu.Unlock(); return c.session }
+func (c *connBase) SetSession(v any) {
+	if !c.beginUse() {
+		return
+	}
+	defer c.endUse()
+	if v == nil {
+		c.clearSession()
+		return
+	}
+	c.session.Store(v)
+}
+
+// atomic.Value keeps its concrete type for life. Clear references only on
+// explicit reset or retirement, without copying a live atomic.Value.
+func (c *connBase) clearSession() {
+	if v := c.session.Load(); v != nil {
+		c.session.Store(reflect.Zero(reflect.TypeOf(v)).Interface())
+	}
+}
 
 func (c *connBase) finish() {
-	c.mu.Lock()
 	c.state.Store(retired)
-	c.session = nil
-	c.mu.Unlock()
+	c.clearSession()
 }
 
 const (
@@ -57,7 +74,7 @@ const (
 
 func (c *connBase) isClosing() bool { return c.state.Load() < 0 }
 
-// Public reads must finish before the reactor retires
+// Public reads and session stores must finish before the reactor retires
 // the fd and delivers OnClose. One CAS checks and reserves the lifetime.
 func (c *connBase) beginUse() bool {
 	for {

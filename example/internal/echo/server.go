@@ -17,9 +17,9 @@ var response = []byte("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Le
 
 func handle(c ddio.Conn, p []byte) {
 	// Save only an unfinished header. OnData's argument is borrowed.
-	if prev, ok := c.Session().([]byte); ok {
+	if prev, _ := c.Session().([]byte); len(prev) != 0 {
 		p = append(prev, p...)
-		c.SetSession(nil)
+		c.SetSession([]byte(nil))
 	}
 	for len(p) > 0 {
 		end := bytes.Index(p, []byte("\r\n\r\n"))

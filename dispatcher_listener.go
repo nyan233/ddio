@@ -77,7 +77,9 @@ func (e *Engine) assign(c *connBase, session any, dial *dialAttempt) error {
 		}
 	}
 	c.r, c.id = e.loops[target], id
-	c.session = session
+	if session != nil {
+		c.session.Store(session)
+	}
 	c.dial, c.update = dial, syncQueued
 	return nil
 }

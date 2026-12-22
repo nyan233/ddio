@@ -40,7 +40,13 @@ type Conn interface {
 	// write deadline and may block. Neither method takes ownership of it.
 	CopyTo(dst io.Writer) (int64, error)
 	ID() uint64
+	// SetSession stores a value with one concrete type for the socket's
+	// lifetime, including any initial dial or attach value. A different
+	// type panics, as with atomic.Value. Nil resets the current type to
+	// its zero value. Calls after close begins are ignored.
 	SetSession(any)
+	// Session returns the value through OnClose, then nil. A reset pointer
+	// is a typed nil until OnClose returns.
 	Session() any
 }
 
