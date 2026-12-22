@@ -172,6 +172,15 @@ func (p *iocp) completeWrite(c *streamConn, n int, err error) {
 	}
 }
 
+func (p *iocp) setRead(conn reactorConn, on bool) error {
+	if !on {
+		return nil // the current receive has completed
+	}
+	c := conn.base()
+	_, packet := conn.(*UDPConn)
+	return p.armRead(c.fd, c.id, packet)
+}
+
 // A zero-length receive leaves all bytes in the socket for OnRead or
 // OnData. Rearming after a partial read notifies us of the remaining bytes.
 func (p *iocp) armRead(fd int, id uint64, packet bool) error {

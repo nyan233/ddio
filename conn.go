@@ -26,9 +26,11 @@ type connBase struct {
 	cause     error
 	dial      *dialAttempt // cleared before OnOpen
 
-	state  atomic.Int32 // sign bit closes admission, low bits count concurrent users
-	update syncState
-	opened bool
+	state       atomic.Int32 // sign bit closes admission, low bits count concurrent users
+	update      syncState
+	opened      bool
+	readPending bool // reactor owns one outstanding read per socket
+	detached    bool // epoll registration removed while both interests are off
 }
 
 func (c *connBase) base() *connBase { return c }

@@ -23,9 +23,12 @@ type EngineConfig struct {
 	Handler            Handler
 	Backend            Backend
 	Reactors           int           // zero uses runtime.GOMAXPROCS(0) at engine creation
+	HandlerWorkers     int           // fixed OnData/OnClose workers per engine, zero runs inline
+	HandlerQueueSize   int           // ready tasks per worker, default 1024
+	EpollOneShot       bool          // use LT + EPOLLONESHOT with workers, ignored by Auto on other backends
 	Balance            Balanced      // nil selects round-robin by connection ID
 	DisableKeepAlive   bool          // suppress TCP keepalive on accepted and dialed sockets, not Attach
-	ReadBufferSize     int           // stream OnData size per reactor, UDP can grow the shared buffer to 64 KiB
+	ReadBufferSize     int           // stream OnData size per reactor or worker, UDP can grow it to 64 KiB
 	MaxWriteBufferSize int           // exclusive limit on unsent payload per stream
 	PoolSize           int           // maximum mapped data capacity in bytes
 	TrimInterval       time.Duration // reclaim idle spans, negative disables automatic trimming
@@ -35,6 +38,18 @@ type EngineConfig struct {
 func (cfg *EngineConfig) defaults() error {
 	if cfg.Handler.OnRead == nil && cfg.Handler.OnData == nil {
 		return fmt.Errorf("ddio: OnRead or OnData required")
+	}
+	if cfg.HandlerWorkers < 0 || cfg.HandlerQueueSize < 0 {
+		return fmt.Errorf("ddio: negative handler worker count or queue size")
+	}
+	if cfg.HandlerWorkers != 0 && cfg.Handler.OnRead != nil {
+		return fmt.Errorf("ddio: OnRead requires HandlerWorkers to be zero")
+	}
+	if cfg.EpollOneShot && (cfg.HandlerWorkers == 0 || (cfg.Backend != Auto && cfg.Backend != Epoll)) {
+		return fmt.Errorf("ddio: EpollOneShot requires handler workers and Auto or Epoll")
+	}
+	if cfg.HandlerWorkers > 0 && cfg.HandlerQueueSize == 0 {
+		cfg.HandlerQueueSize = 1024
 	}
 	if cfg.Reactors == 0 {
 		cfg.Reactors = runtime.GOMAXPROCS(0)

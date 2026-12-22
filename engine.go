@@ -12,20 +12,22 @@ import (
 
 // Engine owns its listeners and a single bounded set of reactors.
 type Engine struct {
-	cfg       EngineConfig
-	ctx       context.Context
-	cancel    context.CancelFunc
-	pool      *globalPool
-	loops     []*reactor
-	listeners []*listener
-	addrs     []func() net.Addr
-	next      atomic.Uint64
-	balanceMu sync.Mutex
-	lookupMu  sync.Mutex // serialize starting DNS workers with shutdown
-	workers   sync.WaitGroup
-	once      sync.Once
-	done      chan struct{}
-	err       error
+	cfg          EngineConfig
+	ctx          context.Context
+	cancel       context.CancelFunc
+	pool         *globalPool
+	loops        []*reactor
+	handlers     []handlerWorker
+	handlersDone sync.WaitGroup
+	listeners    []*listener
+	addrs        []func() net.Addr
+	next         atomic.Uint64
+	balanceMu    sync.Mutex
+	lookupMu     sync.Mutex // serialize starting DNS workers with shutdown
+	workers      sync.WaitGroup
+	once         sync.Once
+	done         chan struct{}
+	err          error
 }
 
 // NewEngine starts the loops only after all resources have been acquired.
@@ -52,6 +54,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		e.pool.close()
 		return nil, err
 	}
+	e.startHandlers()
 	e.workers.Add(len(e.listeners) + len(e.loops))
 	for _, r := range e.loops {
 		go r.run()
@@ -69,8 +72,15 @@ func (e *Engine) init() error {
 		if err != nil {
 			return err
 		}
+		if e.cfg.EpollOneShot {
+			if ep, ok := p.(interface{ enableOneShot() }); ok {
+				ep.enableOneShot()
+			}
+		}
 		r := &reactor{e: e, p: p, pool: &e.pool.locals[i], conns: make(map[uint64]reactorConn), drained: make(chan struct{}, 1)}
-		if e.cfg.Handler.OnRead == nil {
+		if e.cfg.HandlerWorkers > 0 {
+			r.parked = make([][]parkedHandler, e.cfg.HandlerWorkers)
+		} else if e.cfg.Handler.OnRead == nil {
 			r.readBuf = make([]byte, e.cfg.ReadBufferSize)
 		}
 		e.loops = append(e.loops, r)
@@ -156,6 +166,12 @@ func (e *Engine) finish() {
 		<-e.ctx.Done()
 	}
 	e.workers.Wait()
+	// All producers have stopped. Workers drain their own close callbacks
+	// (including those parked during shutdown) before the pool is released.
+	for i := range e.handlers {
+		close(e.handlers[i].tasks)
+	}
+	e.handlersDone.Wait()
 	if err := e.pool.close(); err != nil && e.err == nil {
 		e.err = err
 	}

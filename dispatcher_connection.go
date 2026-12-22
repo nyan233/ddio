@@ -11,12 +11,12 @@ import (
 )
 
 type reactor struct {
-	e       *Engine
-	p       poller
-	pool    *localPool
-	pipe    splicePipe
-	readBuf []byte
-	packets sock.PacketReader
+	e    *Engine
+	p    poller
+	pool *localPool
+	pipe splicePipe
+	readBuffers
+	parked  [][]parkedHandler
 	conns   map[uint64]reactorConn
 	timers  timerHeap
 	drained chan struct{}                    // a closing connection has no remaining users
@@ -34,8 +34,10 @@ type reactor struct {
 // use the unique ID, so connBase needs no back pointer to a protocol type.
 // A command arriving after retirement cannot match a reused descriptor.
 type connCommand struct {
-	add reactorConn
-	id  uint64
+	add      reactorConn
+	id       uint64
+	readDone bool
+	slot     *handlerWorker
 }
 
 // Wake only on the empty-to-nonempty edge. Neither the inbox nor a
@@ -85,6 +87,20 @@ func (r *reactor) run() {
 		r.mu.Unlock()
 		for i, cmd := range work {
 			work[i] = connCommand{}
+			if cmd.slot != nil {
+				if stop {
+					cmd.slot.release()
+				} else {
+					r.resumeHandler(cmd.slot)
+				}
+				continue
+			}
+			if cmd.readDone {
+				if !stop {
+					r.resumeRead(cmd.id)
+				}
+				continue
+			}
 			conn := cmd.add
 			if conn == nil {
 				conn = r.conns[cmd.id]
@@ -133,6 +149,10 @@ func (r *reactor) run() {
 			}
 			if ev.err != nil {
 				c.terminate(ev.err)
+				continue
+			}
+			if len(r.e.handlers) != 0 {
+				r.workerEvent(conn, ev)
 				continue
 			}
 			if ev.read {
@@ -207,7 +227,6 @@ func (r *reactor) syncConn(conn reactorConn, stop bool) {
 	r.updateTimer(c)
 	c.update = synced
 	if c.isClosing() {
-		cause := c.cause
 		c.mu.Unlock()
 		// Taking mu above drained writers and transfers. No new I/O can
 		// start. Drain public reads and session stores before OnClose.
@@ -221,10 +240,11 @@ func (r *reactor) syncConn(conn reactorConn, stop bool) {
 		if stream != nil {
 			stream.discard()
 		}
-		if onClose := r.e.cfg.Handler.OnClose; onClose != nil {
-			onClose(conn, cause)
+		if len(r.e.handlers) != 0 && (c.readPending || r.e.cfg.Handler.OnClose != nil) {
+			r.submitHandler(conn, true)
+			return
 		}
-		c.finish()
+		finishHandler(r.e.cfg.Handler, conn)
 		return
 	}
 	c.mu.Unlock()

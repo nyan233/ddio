@@ -113,8 +113,25 @@ func TestC1M(t *testing.T) {
 	default:
 		t.Fatal("DDIO_C1M_READ must be OnRead or OnData")
 	}
+	var workers int
+	if raw := os.Getenv("DDIO_C1M_WORKERS"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			t.Fatal("DDIO_C1M_WORKERS must be a nonnegative integer")
+		}
+		workers = n
+	}
+	var oneShot bool
+	if raw := os.Getenv("DDIO_C1M_ONESHOT"); raw != "" {
+		on, err := strconv.ParseBool(raw)
+		if err != nil {
+			t.Fatal("DDIO_C1M_ONESHOT must be a boolean")
+		}
+		oneShot = on
+	}
 	e, err := ddio.NewEngine(ddio.EngineConfig{MultiAddr: listen, Reactors: 4,
 		DisableKeepAlive: true, Handler: handler,
+		HandlerWorkers: workers, EpollOneShot: oneShot,
 		OnError: func(err error) {
 			if failures.Add(1) == 1 {
 				t.Log(err)
@@ -132,7 +149,7 @@ func TestC1M(t *testing.T) {
 	for _, a := range e.Addrs() {
 		ports = append(ports, strconv.Itoa(a.(*net.TCPAddr).Port))
 	}
-	t.Logf("go=%s page=%d cpus=%d backend=%s read=%s reactors=4 host=%s ports=%d keepalive=off", runtime.Version(), os.Getpagesize(), runtime.NumCPU(), e.Backend(), mode, host, p.ports)
+	t.Logf("go=%s page=%d cpus=%d backend=%s read=%s reactors=4 workers=%d oneshot=%t host=%s ports=%d keepalive=off", runtime.Version(), os.Getpagesize(), runtime.NumCPU(), e.Backend(), mode, workers, oneShot && e.Backend() == ddio.Epoll, host, p.ports)
 
 	var peak int64
 	var usage processUsage
@@ -297,8 +314,8 @@ func TestC1M(t *testing.T) {
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if closes.Load() != int64(p.total) || e.Stats().Connections != 0 {
-		t.Fatalf("incomplete shutdown: closes=%d", closes.Load())
+	if s := e.Stats(); closes.Load() != int64(p.total) || s.Connections != 0 || s.QueuedHandlers != 0 || s.ParkedHandlers != 0 {
+		t.Fatalf("incomplete shutdown: closes=%d stats=%+v", closes.Load(), s)
 	}
 	if p.total != target {
 		t.Fatalf("partial sample: connections=%d target=%d echoes=%d peak_bytes=%d", p.total, target, expected, peak)

@@ -15,7 +15,7 @@ import (
 // Limit work per readiness event. LT will signal again if packets remain.
 const maxPackets = 32
 
-// PacketReader belongs to one reactor. Size the batch for observed bursts,
+// PacketReader belongs to one reactor or worker. Size the batch for observed bursts,
 // keeping all payload buffers and syscall arguments off the per-socket path.
 type PacketReader struct {
 	single   singlePacketReader
@@ -59,7 +59,7 @@ func (b *packetBatch) expand(first []byte) {
 	b.grow = false
 }
 
-// Read receives only the packets already queued. The reactor lends the same
+// Read receives only the packets already queued. The caller lends the same
 // 64 KiB buffer for slot zero on every call, including after a fallback.
 func (r *PacketReader) Read(fd int, first []byte) ([]Packet, error) {
 	if r.disabled {

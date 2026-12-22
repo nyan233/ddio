@@ -5,8 +5,12 @@ import (
 	"net"
 )
 
-// Handler is shared by all reactors. Callbacks must not block the reactor.
-// OnRead takes precedence over OnData. OnData borrows bytes until it returns.
+// Handler is shared by all reactors. OnOpen and OnRead run on the reactor.
+// With HandlerWorkers enabled, a socket's OnData and OnClose run serially
+// on its assigned worker. Slow callbacks delay other sockets on that worker.
+// Use Stop and DialAsync inside callbacks. Never wait for engine shutdown there.
+// OnRead requires HandlerWorkers == 0 and takes precedence over OnData.
+// OnData borrows bytes until it returns.
 // A UDP listener opens once per socket. OnRead can use net.PacketConn.
 // Each UDP OnData receives one datagram and a Conn that replies to its sender.
 type Handler struct {

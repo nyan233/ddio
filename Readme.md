@@ -8,7 +8,7 @@
 
 每条连接固定在一个 Reactor 上，回调按顺序执行。业务 goroutine 可以在回调返回后写响应。流式连接优先直写，只有未发完的部分才进入分段写队列。
 
-[快速开始](#快速开始) · [接入 Go 项目](#接入-go-项目) · [自定义读取](#自定义读取) · [写入与转发](#写入与积压) · [平台支持](#平台支持) · [容量实测](#容量实测) · [LittleRPC 接入](integration/littlerpc/README.md)
+[快速开始](#快速开始) · [接入 Go 项目](#接入-go-项目) · [自定义读取](#自定义读取) · [Worker 模式](#worker-模式) · [写入与转发](#写入与积压) · [平台支持](#平台支持) · [容量实测](#容量实测) · [LittleRPC 接入](integration/littlerpc/README.md)
 
 > [!NOTE]
 > 本文对应 `feature/reactor-v1` 重构预览版。`v0.1.0` 使用旧接口，升级前请查看[迁移说明](docs/refactor.md#7-旧接口迁移与-littlerpc-接入)。
@@ -81,11 +81,11 @@ printf 'ping\n' | nc -u -w 1 127.0.0.1 9000
 
 - **TCP 和 Unix 流**每次交付一段字节。一次回调可能只包含半条消息，也可能包含多条，应用负责分帧。
 - **UDP** 每次交付一个完整数据报，包括空报文。回调里的 `c.Write` 会回复当前发送方。所有发送方共享监听 socket 的 ID、Session 和截止时间，**调用 `c.Close()` 会关闭整个 UDP 监听**。
-- **缓冲区**由 Reactor 复用。`p` 只在 `OnData` 返回前有效，可以直接传给 `Write`。若要交给其他 goroutine 处理，先用 `append([]byte(nil), p...)` 复制。
+- **缓冲区**由执行读取的 Reactor 或 Worker 复用。`p` 只在 `OnData` 返回前有效，可以直接传给 `Write`。若要交给其他 goroutine 处理，先用 `append([]byte(nil), p...)` 复制。
 
 ## 自定义读取
 
-配置 `OnRead` 后，ddio 将数据留在套接字中，省去每个 Reactor 的 `OnData` 读缓冲。两者同时配置时只调用 `OnRead`。同一条连接只交给一个读取者。
+配置 `OnRead` 后，ddio 将数据留在套接字中，省去每个 Reactor 的 `OnData` 读缓冲。保持 `HandlerWorkers` 为零，同时配置两种回调时只调用 `OnRead`。同一条连接只交给一个读取者。
 
 假设 TCP 协议每帧固定 4 字节。把上例的 `MultiAddr` 改为 `[]string{"127.0.0.1:9000"}`，把 `Handler` 改为 `frameHandler()`，再将下面的函数添加到 `main.go`。
 
@@ -120,9 +120,28 @@ func frameHandler() ddio.Handler {
 - `SetSession` 首次存入非空值后，具体类型固定。可替换同类型的解析器指针，改存其他类型会触发 `panic`。`SetSession(nil)` 重置为该类型的零值，指针需在类型断言后判空。`OnClose` 仍能读到会话，回调结束后 `Session()` 返回 `nil`。
 - UDP 监听端自读时，通过 `c.(net.PacketConn)` 的 `ReadFrom` 获取发送方，再用 `WriteTo` 回复。缓冲区过小会返回 `io.ErrShortBuffer` 并丢弃该报文的剩余部分。
 
+## Worker 模式
+
+默认 `HandlerWorkers = 0`，`Handler` 的回调都在所属 Reactor 上运行，适合快速分帧、解析协议等短任务。如果 `OnData` 会执行耗时业务，可以用固定数量的 Worker 隔离这些回调。上面的示例提交早于此功能，试用时请使用包含 [handler_worker.go](handler_worker.go) 的源码，将示例中的 `NewEngine` 调用改为以下写法。
+
+```go
+e, err := ddio.NewEngine(ddio.EngineConfig{
+	MultiAddr:        []string{"127.0.0.1:9000"},
+	Handler:          ddio.Handler{OnData: echo},
+	HandlerWorkers:   8,
+	HandlerQueueSize: 1024,
+	EpollOneShot:     true,
+})
+```
+
+- **执行顺序**。`OnOpen` 和成功拨号的完成回调仍在 Reactor 执行。一个 Engine 的所有 Reactor 共享这些 Worker。每条连接按 `hash(fd) % HandlerWorkers` 固定到一个 Worker，由它读取并串行调用 `OnData` 和 `OnClose`。慢回调会延迟同一 Worker 上的其他连接。UDP 监听端所有发送方共用同一个 Worker。
+- **启动检查**。配置了 `OnRead` 时，`HandlerWorkers` 必须为零。`EpollOneShot` 默认关闭，开启时要求使用 Worker 且后端为 `Auto` 或 `Epoll`。`Auto` 选到其他后端时忽略这个优化。
+- **队列满时**。每个 Worker 的就绪队列默认容纳 1024 个任务。Reactor 暂停该连接的读通知，等队列有空位再派发，写入和截止时间继续处理。`e.Stats()` 中的 `QueuedHandlers` 统计已入队任务，`ParkedHandlers` 统计等待空位的任务。后者不受 `HandlerQueueSize` 限制，长时间阻塞会积累等待关闭的连接和会话。
+- **停止服务**。`Stop` 取消尚未执行的读取。已经进入的回调返回后，同一 Worker 执行 `OnClose`。`Wait` 和 `Close` 会等待 Worker 退出，只能在回调外调用。
+
 ## 连接与写入
 
-Engine 默认创建 `runtime.GOMAXPROCS(0)` 个 Reactor，按轮询顺序分配新连接。同一 Reactor 上的连接共用事件循环，耗时业务应交给其他 goroutine。
+Engine 默认创建 `runtime.GOMAXPROCS(0)` 个 Reactor，按轮询顺序分配新连接。同一 Reactor 上的连接共用事件循环，`OnOpen` 和 `OnRead` 应尽快返回。
 
 `MultiAddr` 和拨号方法都接受 `host:port`、`tcp://`、`udp://`、`udp4://`、`udp6://` 和 `unix://` 地址。省略协议时，`host:port` 按 TCP 处理。
 
@@ -202,7 +221,7 @@ Linux 测试全部走直写，未覆盖慢读积压。[Windows 测试](docs/prev
 ```sh
 go test ./...
 go test -race ./...
-go test -run '^$' -bench '^(BenchmarkPoolFIFO|BenchmarkUDPReceivePerPacket)$' -benchmem .
+go test -run '^$' -bench '^(BenchmarkPoolFIFO|BenchmarkTCPHandler|BenchmarkUDPReceivePerPacket)$' -benchmem .
 ```
 
 [接口定义](interface.go) · [配置与默认值](config.go) · [Reactor 设计](docs/refactor.md) · [CI 配置](.github/workflows/ci.yml) · [带 pprof 的示例](example/http-echo-pprof/)

@@ -10,6 +10,8 @@
 
 服务端和客户端是两个进程。服务端用 4 个 Reactor，默认用 `OnData` 回显。设置 `DDIO_C1M_READ=OnRead` 可改测自读回调，每次从共享池借一块 16 KiB 缓冲。两种模式都检查自动选择的后端在 Linux 上为 epoll，在 Windows 上为 IOCP。
 
+用 `DDIO_C1M_WORKERS` 设置整个 Engine 共享的 Worker 数量，默认 0 代表本地处理。非零值仅适用于 `OnData`。Linux 上可再设 `DDIO_C1M_ONESHOT=true`，让 epoll 在派发后自动暂停通知。关闭时会核对所有连接的 `OnClose` 次数，并检查就绪队列和待派发列表已清空。
+
 `sample` 的目标数须为 5,000 的倍数，最多 1,000,000。`sample` 和 `full` 使用 128 个监听端口。每轮约一秒，每条活跃连接错峰发送 64 B 并核对连接序号、轮次和完整回显。每遍轮换覆盖全部连接。结束时核对关闭回调总数和剩余连接数。
 
 容量测试和命令行示例都显式关闭两端的 TCP 保活。百万连接在相近时刻发出保活探测会给回环接收队列带来额外压力。这里仅测量空闲连接和指定活跃集的业务流量。实际部署若关闭保活，需另行考虑失联检测。
@@ -46,6 +48,16 @@ go test -tags=c1m -run '^TestC1M$' -count=1 -v -timeout=40m ./example/capacity
 
 ```sh
 DDIO_C1M=smoke go test -tags=c1m -run '^TestC1M$' -count=1 -v -timeout=1m ./example/capacity
+```
+
+下面的样本使用 4 个 Worker 和 10 万条连接。去掉 `DDIO_C1M_ONESHOT` 可以比较普通 LT，继续去掉 `DDIO_C1M_WORKERS` 可以比较本地处理。文件描述符硬上限需至少为 100256。
+
+```sh
+(
+  ulimit -Sn 100256 &&
+  DDIO_C1M=sample DDIO_CONNECTIONS=100000 DDIO_C1M_WORKERS=4 DDIO_C1M_ONESHOT=true \
+    go test -tags=c1m -run '^TestC1M$' -count=1 -v -timeout=5m ./example/capacity
+)
 ```
 
 完整版需为两个进程各预留至少 1,000,256 个文件描述符，另需足够的系统文件表、epoll 监听额度和内核内存。请使用空闲的本地环境，先检查 `ulimit -Hn`、`/proc/sys/fs/epoll/max_user_watches` 和可用内存。以下命令仅在硬上限允许时调整子 shell 的软上限。

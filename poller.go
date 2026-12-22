@@ -70,13 +70,31 @@ func (p *pollSet) finishConnect(fd int, id uint64) error {
 	return nil
 }
 func (p *pollSet) setWrite(c *streamConn, on bool) error {
+	return p.interest(c.base(), !c.readPending, on)
+}
+func (p *pollSet) setRead(conn reactorConn, on bool) error {
+	return p.interest(conn.base(), on, watchingWrite(conn))
+}
+func (p *pollSet) interest(c *connBase, read, write bool) error {
 	i, ok := p.slots[c.fd]
-	if !ok || p.ids[i] != c.id {
+	if ok && p.ids[i] != c.id {
 		return ErrConnClosed
 	}
-	p.fds[i].Events = sock.PollRead
-	if on {
-		p.fds[i].Events |= sock.PollWrite
+	var events int16
+	if read {
+		events |= sock.PollRead
+	}
+	if write {
+		events |= sock.PollWrite
+	}
+	switch {
+	case events == 0:
+		// Even a zero mask reports terminal conditions on a paused socket.
+		p.remove(c.fd)
+	case !ok:
+		p.watch(c.fd, c.id, events)
+	default:
+		p.fds[i].Events = events
 	}
 	return nil
 }

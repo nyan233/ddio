@@ -46,7 +46,7 @@ ddio 管理 TCP 连接、事件通知和有界的待发送数据。应用控制�
 1. **启动**。先校验地址、回调和资源上限，完成后端选择及初始化，再启动接入。监听多个地址时共享一组 Reactor。`SO_REUSEPORT` 可用时允许多个监听者，否则每个地址一个监听者。任一步失败都按逆序释放本次已创建的资源。
 2. **接入**。服务端在 Accept 后、客户端在提交 connect 前分配 Reactor。默认按递增连接 ID 轮询，连接在关闭前归属不变。自定义 [Balanced](../interface.go) 只需实现 `Target`，同一个 Engine 串行调用该方法。
 3. **发布**。所属 Reactor 建立连接表项，完成注册，串行调用 `OnOpen`，之后才派发读取回调。连接持有稳定 ID，事件携带可验证的注册标识，防止 FD 被复用后旧事件命中新连接。平台句柄保留原生宽度，不能沿用 [Event](../event.go) 的 `int32` 存储所有平台句柄。
-4. **运行**。同一连接的回调在所属 Reactor 上串行执行。工作线程可并发调用 `Write` 和 `Close`。Reactor 负责更改监听集合、终结连接及执行定时任务。每轮限制单连接工作量，避免繁忙连接独占循环。
+4. **运行**。同一连接的回调默认在所属 Reactor 上串行执行。启用 [Worker 模式](#worker-调度) 后，读取数据、执行 `OnData` 和 `OnClose` 由该连接的 Worker 负责。外部 goroutine 可并发调用 `Write` 和 `Close`。Reactor 负责更改监听集合、终结连接及执行定时任务。
 5. **停止**。先停止接入，唤醒所有循环，按立即关闭规则处理存量连接，等待在途操作释放引用，再关闭后端和全局池。启动失败和重复停止都不能遗留 FD、映射或 goroutine。
 
 ### 客户端建连
@@ -99,18 +99,29 @@ type Conn interface {
 
 **会话**。每个 `connBase` 内嵌一个 `atomic.Value`，直接存储 Parser 指针等会话值。首次非空写入确定具体类型，后续换类型会触发 `panic`。`SetSession(nil)` 重置为已确定类型的零值，类型保持不变。关闭开始后拒绝新的设置，等待在途设置完成后派发 `OnClose`。回调仍可读取最后的会话，返回后释放引用，`Session()` 返回 `nil`。应用负责同步会话对象内部的可变数据。
 
-**读取和关闭**。Reactor 独占注销与关闭 fd 的操作，内部读取可以直接使用 fd。公开的 `Read` 和 `ReadFrom` 通过同一个原子整数检查关闭位并登记在途读取，避免检查后 fd 被关闭并复用。首次关闭在写锁内记录原因、设置关闭位，拒绝后续 I/O。Reactor 释放连接锁，等待已有读取结束，再注销 fd、关闭并丢弃写队列。正常读取和逐包关闭检查均无需获取写锁。
+**读取和关闭**。Reactor 独占注销与关闭 fd 的操作，在本地读取时可以直接使用 fd。Worker 的读取和公开的 `Read`、`ReadFrom` 通过同一个原子整数检查关闭位并登记在途读取，避免检查后 fd 被关闭并复用。首次关闭在写锁内记录原因、设置关闭位，拒绝后续 I/O。Reactor 释放连接锁，等待已有读取结束，再注销 fd、关闭并丢弃写队列。正常读取和逐包关闭检查均无需获取写锁。
 
 **截止时间**。只为设置了截止时间的连接登记定时任务。更新时使旧任务失效，零时间清除，关闭后不再触发。到期走统一超时关闭路径。
 
 | 回调配置 | 收到可读通知后的动作 | 读缓冲归属 |
 | --- | --- | --- |
-| 注册 `OnRead` | 调用一次 `OnRead(conn)`，由用户的 Reader 调用 `conn.Read(p)`。同时配置两种回调时优先走此路径 | 调用者提供，ddio 不预读、不另分配读缓冲 |
-| 流式连接仅注册 `OnData` | Reactor 读取正长度字节后同步调用 `OnData(conn, data)`。一次回调可能包含半条或多条应用消息 | 每个 Reactor 按需复用一块缓冲，回调结束即失效。异步保留必须复制 |
-| UDP 仅注册 `OnData` | 每个完整数据报触发一次回调，包括零长度报文 | Reactor 复用单包或批量接收缓冲，异步保留必须复制 |
+| 注册 `OnRead` | 仅支持 `HandlerWorkers = 0`。调用一次 `OnRead(conn)`，由用户的 Reader 调用 `conn.Read(p)`。同时配置两种回调时优先走此路径 | 调用者提供，ddio 不预读、不另分配读缓冲 |
+| 流式连接仅注册 `OnData` | 读到正长度字节后同步调用 `OnData(conn, data)`。一次回调可能包含半条或多条应用消息 | 每个 Reactor 或 Worker 复用一块缓冲，回调结束即失效。异步保留必须复制 |
+| UDP 仅注册 `OnData` | 每个完整数据报触发一次回调，包括零长度报文 | Reactor 或 Worker 复用单包或批量接收缓冲，异步保留必须复制 |
 | 两者都未注册 | 建议启动时返回配置错误，避免反复收到无人消费的读事件 | 无 |
 
 对同一条连接只允许一个读取者。`OnRead` 应消费可读数据，读到本轮预算即可返回。暂时无数据时返回 `0, EAGAIN` 或对应平台的等价错误，对端正常结束返回 `0, io.EOF`。当数据和 EOF 同时就绪时先交付剩余数据，读尽后再通知关闭。回调若已主动关闭连接，本轮后续事件失效。应用自行处理分帧、半包、粘包和业务调度。
+
+### Worker 调度
+
+`HandlerWorkers > 0` 时，[Engine](../engine.go) 启动固定数量的 [Worker](../handler_worker.go)。所有 Reactor 共享这组 goroutine，按 `hash(fd) % HandlerWorkers` 派发。`OnOpen` 和成功拨号的完成回调先在 Reactor 执行。即使同时提供了 `OnData`，启用 Worker 并注册 `OnRead` 也会在创建 Engine 时返回错误。
+
+1. Reactor 标记 `readPending` 并暂停读通知。每个 socket 最多有一个排队中或执行中的读任务。写监听、定时器和关闭仍由 Reactor 独立推进。
+2. 每个 Worker 有 `HandlerQueueSize` 个就绪槽，默认 1024。满时，Reactor 按 Worker 记录等候的连接 ID，同一对 Reactor 和 Worker 只登记一次等待。Worker 取走任务时，把空位交给最先等待的 Reactor。后者跳过已失效的 ID，按顺序补交任务。就绪队列和等候列表均不存放数据包。
+3. Worker 收到任务才读取，按需复用自己的读缓冲和 UDP 批量接收状态。仅在系统读取期间保护 fd，进入用户回调前解除保护。回调结束后通过控制队列提交连接 ID。Reactor 查表确认原连接仍然有效后恢复读通知。
+4. 关闭时 Reactor 可以立即回收 fd 和积压写段。已开始的回调仍持有 Session，终结任务携带原连接对象并发给同一 Worker。停机时取消未开始的读取，等全部 Reactor 退出后，Worker 处理完剩余终结任务再退出。`HandlerQueueSize` 只限制就绪队列，等待空位的关闭任务仍保留连接和 Session。
+
+Linux 默认使用 LT。暂停读取且没有待写数据时，普通 LT 暂时移除注册，避免挂断事件反复唤醒。可选的 `EpollOneShot` 让内核在派发后自动停用整个注册，通常只需在读完成后执行一次 `MOD`。如果写队列仍有积压，Reactor 会单独恢复写通知。仅可写事件也会消耗一次注册，因此必须同时恢复仍然需要的读写兴趣。唤醒管道和正在建连的 socket 始终使用普通 LT。
 
 ## 4. 发送、积压与关闭
 
@@ -259,8 +270,8 @@ Linux 上，`MADV_DONTNEED` 可用于释放冷页并保留地址映射，`MADV_F
 
 | 平台 | 首选路径 | 回退与实现要点 |
 | --- | --- | --- |
-| Linux、Android | epoll LT | 普通连接接入时 ADD 一次，持续监听读。仅在需要切换写监听时 MOD。用注册元数据区分监听和连接，不能依赖 `EPOLLET`。可回退到 poll |
-| macOS、iOS、已适配的 BSD | kqueue | `EVFILT_READ` 与 `EVFILT_WRITE` 分别维护，读过滤器持续有效，写过滤器按需启停。可回退到 poll |
+| Linux、Android | epoll LT | 本地模式接入时 ADD 一次，仅在切换写监听时 MOD。Worker 模式可选 LT 加 `EPOLLONESHOT`。可回退到 poll |
+| macOS、iOS、已适配的 BSD | kqueue | `EVFILT_READ` 与 `EVFILT_WRITE` 分别维护，Worker 模式用 `EV_DISABLE` 和 `EV_ENABLE` 暂停和恢复读过滤器。可回退到 poll |
 | Windows | IOCP | 每个 Reactor 关联独立完成端口并串行消费。显式选择 `Poll` 时使用 WSAPoll |
 | 其他具有 poll 支持的平台 | poll | 每个 Reactor 复用连续的描述符数组和位置索引。无可用实现时返回明确的不支持错误 |
 

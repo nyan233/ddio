@@ -7,12 +7,13 @@
 | 模块 | 首版行为 |
 | --- | --- |
 | [Engine](../engine.go) 和 [Reactor](../dispatcher_connection.go) | Reactor 数量默认取创建 Engine 时的 `runtime.GOMAXPROCS(0)`，可通过 `EngineConfig.Reactors` 显式指定。多个地址共享这一组循环，每个地址一个接入循环。兼容旧地址里的 `level` 语法，权重不再影响循环数量 |
+| [Worker](../handler_worker.go) | 默认本地执行。设置 `HandlerWorkers` 后，同一 socket 的读取、`OnData` 和 `OnClose` 在同一个 Worker 上串行处理。`OnOpen` 留在 Reactor。启用 Worker 时不接受 `OnRead` |
 | [客户端拨号](../dial.go) 和 [连接注册](../dispatcher_open.go) | `Dial` 和 `DialAsync` 共享 Reactor 建连流程。IOCP 使用 `ConnectEx`，其他后端通过可写事件和 `SO_ERROR` 判断结果。成功后先执行 `OnOpen` 和拨号完成回调，再派发读事件 |
 | [公共连接状态](../conn.go) 和 [定时器](../timer_heap.go) | 三种连接通过同一套逻辑管理各自的 ID、会话、截止时间和关闭流程。每个设置了截止时间的 socket 最多占用一个堆节点，任一截止时间到期即关闭。零时间取消 |
 | [流式写入](../write.go) | TCP 和 Unix 流最多 4 次预写，旧数据优先，最多 16 个向量。异步发送每轮最多 256 KiB。单连接默认积压上限 16 MiB，达到即关闭。读回调可以在任意一次短读后返回 |
-| [UDP](../conn_udp.go) | 一次写入发送一条数据报。每个监听 socket 只注册一次，`OnData` 拿到带有当前发送方地址的回复对象。发送缓冲满时返回 `EAGAIN` |
+| [UDP](../conn_udp.go) | 一次写入发送一条数据报。每个监听 socket 只触发一次 `OnOpen`，`OnData` 拿到带有当前发送方地址的回复对象。发送缓冲满时返回 `EAGAIN` |
 | [内存池](../pool.go) | 默认全局上限 256 MiB，按整组向下取整。4 KiB 块，每组 64 块。每个 Reactor 最多留一组完全空闲的热备。全局池到达上限时可借走其他 Reactor 的空闲组 |
-| [配置](../config.go) 和 [统计](../stats.go) | `OnData` 每个 Reactor 共享 16 KiB。默认每 30 秒回收完全空闲的组，负间隔停用定时回收。回收计数是成功提交的字节累计值，实际驻留量由操作系统统计 |
+| [配置](../config.go) 和 [统计](../stats.go) | 流式 `OnData` 默认由每个 Reactor 或 Worker 复用 16 KiB。`QueuedHandlers` 和 `ParkedHandlers` 分别统计就绪和等待队列空位的任务。默认每 30 秒回收完全空闲的组，负间隔停用定时回收 |
 
 Unix 通过匿名映射提供写队列的数据区，Windows 使用 VirtualAlloc。首版只回收完全空闲的组。[回归测试](../pool_test.go) 直接验证写队列内存池的块隔离、首块复用、整组回收与跨 Reactor 调剂。
 
@@ -26,6 +27,24 @@ Unix 通过匿名映射提供写队列的数据区，Windows 使用 VirtualAlloc
 - Windows 的 `OnRead` 和 `OnData` 默认都走 IOCP。Windows 原生测试覆盖了延迟读取、逐字节读取和显式选择 WSAPoll。慢读用例限制接收窗口，并按 64 KiB 分块写入，确保写队列出现积压。
 - Windows amd64 和 386、Linux amd64 和 386、Android arm64、FreeBSD、OpenBSD、NetBSD、DragonFly BSD 和 Solaris amd64 交叉构建通过。iOS arm64 只编译核心库，示例可执行文件需要外部链接。
 - [LittleRPC 模块](../integration/littlerpc/README.md) 在 macOS 上通过四种服务端和客户端排列，以及应用 Reader 临时修复后的自读用例。Linux 下双端均为 `nbio_tcp` 时，竞态检测能复现 LittleRPC 服务端 `onOpen` 和 `onClose` 对会话状态的并发访问。该独立模块单独测试，LittleRPC 的默认后端保持不变。
+
+## Worker 模式验证
+
+2026-12-22，Go 1.25.0，Linux ARM64 本地虚拟机，4 vCPU，内核 6.8.0-117-generic。下面是 [TCP 回环基准](../handler_bench_test.go) 的 5 轮中位数。固定一个 Reactor，单连接每次发送 64 B，等待处理完成后再发送下一次。Worker 两列均使用一个 Worker。
+
+| 每轮操作 | 本地 LT | Worker LT | Worker LT + OneShot |
+| --- | ---: | ---: | ---: |
+| 读完后通过本地 channel 通知发送方 | 51.18 µs | 55.80 µs | 54.67 µs |
+| 回显 64 B | 47.37 µs | 68.53 µs | 67.67 µs |
+| 回复 4 MiB，每轮都有写积压 | 1.036 ms | 1.119 ms | 1.128 ms |
+
+```sh
+go test -run '^$' -bench '^BenchmarkTCPHandler$' -benchtime=350ms -count=5 -benchmem .
+```
+
+本次短回调中，本地执行耗时最低，两种 Worker 模式的测量区间重叠。慢回调隔离由[并发测试](../handler_worker_test.go)验证，覆盖阻塞期间的其他 Worker、连接超时、8 MiB 写积压、队列饱和和停机。macOS 实跑 kqueue 和 poll，Linux 实跑 epoll LT、LT 加 OneShot 和 poll。Windows 的 Worker 路径仅做了交叉编译，下文 Windows 容量数据来自此前的本地回调版本。
+
+[本地容量样本](../example/capacity/README.md#linux)使用 4 个 Reactor、4 个 Worker、epoll LT 加 OneShot，关闭两端 TCP 保活。10 万条连接空闲 30 秒后，每轮 5,000 条活跃，固定 30 轮，再轮换覆盖全部连接。25 万次 64 B 回显全部成功，最慢一轮的 p99 为 4.31 ms，从建连到恢复空闲的服务端峰值 RSS 为 43,839,488 B（41.81 MiB）。停机后核对了 10 万次关闭回调和两个队列清零。该样本只覆盖 10 万条连接。
 
 ## Windows IOCP 容量测试
 

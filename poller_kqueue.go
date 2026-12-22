@@ -68,6 +68,12 @@ func (p *kqueue) finishConnect(fd int, id uint64) error {
 	}
 	return p.add(fd, id)
 }
+func (p *kqueue) setRead(conn reactorConn, on bool) error {
+	if on {
+		return p.change(conn.base().fd, unix.EVFILT_READ, unix.EV_ENABLE)
+	}
+	return p.change(conn.base().fd, unix.EVFILT_READ, unix.EV_DISABLE)
+}
 func (p *kqueue) setWrite(c *streamConn, on bool) error {
 	if on {
 		return p.change(c.fd, unix.EVFILT_WRITE, unix.EV_ADD)

@@ -170,18 +170,31 @@ func (u *UDPConn) send(parts [][]byte, peer netip.AddrPort) (int, error) {
 func (*UDPConn) CopyFrom(io.Reader) (int64, error) { return 0, syscall.EOPNOTSUPP }
 func (*UDPConn) CopyTo(io.Writer) (int64, error)   { return 0, syscall.EOPNOTSUPP }
 
-func (r *reactor) readPacket(u *UDPConn) {
-	// Grow the shared buffer only on reactors that actually handle datagrams.
+func (b *readBuffers) readPacket(u *UDPConn) {
+	// Grow the buffer only on execution loops that actually handle datagrams.
 	// Preserve its configured length for subsequent stream reads.
 	const packetSize = 64 << 10
-	if cap(r.readBuf) < packetSize {
-		r.readBuf = make([]byte, len(r.readBuf), packetSize)
+	r := u.r
+	if cap(b.readBuf) < packetSize {
+		size := r.e.cfg.ReadBufferSize
+		capacity := packetSize
+		if size > capacity {
+			capacity = size
+		}
+		b.readBuf = make([]byte, size, capacity)
 	}
-	// Only this reactor can unregister or close the descriptor. No lock is
-	// held across the callbacks, which can write or close the socket.
-	packets, err := r.packets.Read(u.fd, r.readBuf[:packetSize])
+	// A worker pins the descriptor only for the receive, never while
+	// running user code. The inline reactor already owns its lifetime.
+	worker := len(r.e.handlers) != 0
+	if worker && !u.beginUse() {
+		return
+	}
+	packets, err := b.packets.Read(u.fd, b.readBuf[:packetSize])
 	for errors.Is(err, syscall.EINTR) {
-		packets, err = r.packets.Read(u.fd, r.readBuf[:packetSize])
+		packets, err = b.packets.Read(u.fd, b.readBuf[:packetSize])
+	}
+	if worker {
+		u.endUse()
 	}
 	if err != nil {
 		if !sock.WouldBlock(err) {

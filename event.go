@@ -15,6 +15,8 @@ type poller interface {
 	// connect registers a pending socket. Only finishConnect enables reads.
 	connect(fd int, id uint64, peer sock.Addr) error
 	finishConnect(fd int, id uint64) error
+	// Workers pause read interest until the callback has returned.
+	setRead(reactorConn, bool) error
 	setWrite(c *streamConn, on bool) error
 	remove(fd int)
 	wait([]event, time.Duration) (int, error)
@@ -22,8 +24,8 @@ type poller interface {
 	close()
 }
 
-// Completion backends rearm after the callback has consumed data. Level-
-// triggered backends need no extra syscall.
+// Inline callbacks only need explicit rearming on completion backends.
+// In worker mode all backends resume reads through setRead.
 type readArmer interface {
 	addPacket(fd int, id uint64) error
 	armRead(fd int, id uint64, packet bool) error
@@ -32,5 +34,11 @@ type readArmer interface {
 type event struct {
 	id          uint64
 	read, write bool
+	rearm       bool // delivery disabled both interests (epoll one-shot)
 	err         error
+}
+
+func watchingWrite(conn reactorConn) bool {
+	s, ok := conn.(streamSocket)
+	return ok && s.stream().watching
 }
