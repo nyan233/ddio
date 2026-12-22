@@ -97,7 +97,8 @@ case <-ctx.Done():
 
 - 每个监听地址对应一个 `*ddio.UDPConn`，固定归属一个 Reactor。`OnOpen`、`OnClose` 和 `Stats().Connections` 按 socket 计算。所有发送方共用 ID、Session 和 deadline，**调用 `Close` 会关闭整个监听 socket**。
 - `OnData` 每次收到一条完整报文，包括空报文。首次收包时 Reactor 将共享缓冲区容量扩展到至少 64 KiB。回调中的 `RemoteAddr()`、`Write` 和 `SendMsg` 指向这条报文的发送方，可保留 `c` 异步回复。跨回调使用 `p` 仍需复制。
-- Linux 的 `OnData` 使用非阻塞 `recvmmsg`。每次就绪只读一批已有报文，逐包回调，不等待凑满。每批从 2 包起，满批后逐步翻倍，最多 32 包。每个处理 UDP 的 Reactor 复用这组缓冲区，按每包 64 KiB 计算最多 2 MiB。其他平台保持单包接收。
+- Linux 和 macOS 的 `OnData` 分别使用非阻塞 `recvmmsg` 和 `recvmsg_x`。每次就绪只读一批已有报文，逐包回调，不等待凑满。每批从 2 包起，满批后逐步翻倍，最多 32 包。每个处理 UDP 的 Reactor 复用这组缓冲区，按每包 64 KiB 计算最多 2 MiB。其他平台保持单包接收。
+- macOS 的 [`recvmsg_x` 是 Apple 私有接口](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/socket_private.h#L712-L741)。首次收包时尝试批量读取，系统返回不支持或权限不足时，当前 Reactor 回退到 `recvmsg`。如需完全禁用该接口，构建时加 `-tags ddio_no_recvmsg_x`。iOS 始终使用单包接收。
 - `OnRead` 由应用逐包读取，ddio 不会预先取包。可用 `pc := c.(net.PacketConn)`，通过 `n, from, err := pc.ReadFrom(buf)` 获取来源，再用 `pc.WriteTo(buf[:n], from)` 回复。缓冲区过小时返回已读前缀和 `io.ErrShortBuffer`，报文剩余部分会被丢弃。监听 socket 在 `OnOpen` 和 `OnRead` 中没有默认对端，直接 `Write` 会返回 `EDESTADDRREQ`。
 - UDP 拨号只在本机关联对端，成功时对端可能尚未监听。拨号端使用 `Read`、`Write` 即可收发，调用 `WriteTo` 会返回 `net.ErrWriteToConnected`。
 - 每次 `Write`、`WriteTo` 或 `SendMsg` 只发送一条报文。UDP 直接发送，暂时不可写时返回 `EAGAIN`，报文过大时返回 `EMSGSIZE`。这两种情况都不会关闭 socket。UDP 不使用流式写队列，`CopyFrom` 和 `CopyTo` 返回 `EOPNOTSUPP`。
@@ -220,6 +221,8 @@ go test -race ./...
 go test -run '^$' -bench BenchmarkPoolFIFO -benchmem .
 # 逐包发送，每轮发送 1、8 或 32 个 128 字节数据报，等待全部 OnData 回调
 go test -run '^$' -bench '^BenchmarkUDPReceivePerPacket$' -benchmem -count=5 .
+# macOS 对照组，关闭批量接收
+go test -tags ddio_no_recvmsg_x -run '^$' -bench '^BenchmarkUDPReceivePerPacket$' -benchmem -count=5 .
 # Linux 发送端启用 UDP_SEGMENT
 go test -run '^$' -bench '^BenchmarkUDPReceive$' -benchmem -count=5 .
 ```

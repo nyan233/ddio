@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && (!darwin || ios || ddio_no_recvmsg_x)
 
 package socket
 
