@@ -3,8 +3,10 @@ package ddio
 import (
 	"errors"
 	"io"
+	"net"
 	"os"
 	"sync/atomic"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -111,6 +113,65 @@ func (p *splicePipe) enqueueLocked(dst *TCPConn) error {
 	return err
 }
 
+// Only bypass Read/Write for known plain streams. A wrapper can promote
+// SyscallConn while implementing its own framing or buffering.
+func rawStream(conn net.Conn) (syscall.RawConn, error) {
+	switch s := conn.(type) {
+	case *net.TCPConn:
+		if s == nil {
+			return nil, syscall.EINVAL
+		}
+		return s.SyscallConn()
+	case *net.UnixConn:
+		if s == nil {
+			return nil, syscall.EINVAL
+		}
+		if addr := s.LocalAddr(); addr != nil && addr.Network() == "unix" {
+			return s.SyscallConn()
+		}
+	}
+	return nil, nil
+}
+
+func (c *TCPConn) copyFromNet(src net.Conn, size int) (int64, error) {
+	raw, err := rawStream(src)
+	if err != nil {
+		return 0, err
+	}
+	if raw == nil {
+		return c.copyFromNetBuffered(src, size)
+	}
+	var n int
+	var handled bool
+	// RawConn owns the read lock and waits for readiness with the caller's
+	// deadline. Do not hold the ddio lock or a pipe during that wait.
+	if pollErr := raw.Read(func(fd uintptr) bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closing {
+			handled, err = true, ErrConnClosed
+			return true
+		}
+		if c.pending != 0 {
+			handled = false
+			return true
+		}
+		p := &c.r.pipe
+		n, err, handled = p.readFD(int(fd), size)
+		if n > 0 {
+			err = p.enqueueLocked(c)
+			return true
+		}
+		return !errors.Is(err, unix.EAGAIN)
+	}); pollErr != nil {
+		return 0, pollErr
+	}
+	if !handled {
+		return c.copyFromNetBuffered(src, size)
+	}
+	return int64(n), err
+}
+
 // spliceOutput sends a single read to a destination outside ddio. The
 // buffer is used only when splice cannot finish in the first callback.
 type spliceOutput struct {
@@ -196,6 +257,36 @@ func (out *spliceOutput) flush(fd int) error {
 		out.pending = out.pending[n:]
 	}
 	return nil
+}
+
+func (c *TCPConn) copyToNet(dst net.Conn) (int64, error) {
+	raw, err := rawStream(dst)
+	if err != nil {
+		return 0, err
+	}
+	if raw == nil {
+		return c.copyToWriter(dst)
+	}
+	var out spliceOutput
+	defer out.release()
+	var handled bool
+	if pollErr := raw.Write(func(fd uintptr) bool {
+		if out.pending == nil {
+			handled, err = out.start(c, int(fd))
+			if !handled || err != nil {
+				// EAGAIN on the source belongs to the next OnRead.
+				return true
+			}
+		}
+		err = out.flush(int(fd))
+		return !errors.Is(err, unix.EAGAIN)
+	}); pollErr != nil {
+		return int64(out.written), pollErr
+	}
+	if !handled {
+		return c.copyToWriter(dst)
+	}
+	return int64(out.written), err
 }
 
 func (c *TCPConn) copyToFile(file *os.File) (int64, error) {

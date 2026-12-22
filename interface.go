@@ -23,12 +23,14 @@ type Conn interface {
 	// As with Write, the caller can reuse all parts on return.
 	SendMsg(parts ...[]byte) (int, error)
 	// CopyFrom sends src to this connection. Files advance from their
-	// current offset. Use io.LimitReader to bound the transfer. Read a ddio
-	// source from its OnRead callback.
+	// current offset. Use io.LimitReader to bound the transfer. A net.Conn
+	// source is read once (up to 64 KiB). An external connection can wait
+	// for its read deadline. For ddio sources, call from the source's OnRead.
 	CopyFrom(src io.Reader) (int64, error)
 	// CopyTo forwards one nonblocking read from this connection to dst.
 	// Call it from OnRead. An empty socket returns EAGAIN, a drained
-	// connection returns io.EOF. A user-supplied writer may block.
+	// connection returns io.EOF. An external net.Conn retains its own
+	// write deadline and may block. Neither method takes ownership of it.
 	CopyTo(dst io.Writer) (int64, error)
 	ID() uint64
 	SetSession(any)

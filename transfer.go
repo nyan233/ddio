@@ -3,6 +3,7 @@ package ddio
 import (
 	"io"
 	"math"
+	"net"
 	"os"
 	"sync"
 	"syscall"
@@ -95,6 +96,11 @@ func (c *TCPConn) CopyFrom(src io.Reader) (int64, error) {
 		return 0, syscall.EINVAL
 	case *TCPConn:
 		n, err = c.copyConn(r, limit)
+	case net.Conn:
+		if limit > relaySize {
+			limit = relaySize
+		}
+		n, err = c.copyFromNet(r, int(limit))
 	case *os.File:
 		if r == nil {
 			return 0, syscall.EINVAL
@@ -156,6 +162,8 @@ func (c *TCPConn) CopyTo(dst io.Writer) (int64, error) {
 			return 0, syscall.EINVAL
 		}
 		return w.copyConn(c, relaySize)
+	case net.Conn:
+		return c.copyToNet(w)
 	case *os.File:
 		if w == nil {
 			return 0, syscall.EINVAL
@@ -168,6 +176,23 @@ func (c *TCPConn) CopyTo(dst io.Writer) (int64, error) {
 // A writer can reenter ddio or close the connection. Keep the scratch space
 // independent of engine shutdown and invoke Write outside the socket lock.
 var relayBuffers = sync.Pool{New: func() any { return new([relaySize]byte) }}
+
+// A foreign connection owns its deadlines and may wait for input. Never
+// retain a ddio lock or an engine mapping across that wait.
+func (c *TCPConn) copyFromNetBuffered(src net.Conn, size int) (int64, error) {
+	buf := relayBuffers.Get().(*[relaySize]byte)
+	defer relayBuffers.Put(buf)
+	n, readErr := src.Read(buf[:size:size])
+	if n < 0 || n > size || (n == 0 && readErr == nil) {
+		return 0, io.ErrNoProgress
+	}
+	if n > 0 {
+		if _, err := c.Write(buf[:n]); err != nil {
+			return int64(n), err
+		}
+	}
+	return int64(n), readErr
+}
 
 func (c *TCPConn) copyToWriter(dst io.Writer) (int64, error) {
 	buf := relayBuffers.Get().(*[relaySize]byte)

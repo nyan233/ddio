@@ -3,11 +3,150 @@ package ddio
 import (
 	"errors"
 	"io"
+	"net"
 	"os"
+	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+func TestCopyNetSocket(t *testing.T) {
+	for _, network := range []string{"tcp", "unix"} {
+		t.Run(network, func(t *testing.T) {
+			var other, peer net.Conn
+			if network == "tcp" {
+				other, peer = externalPair(t, "tcp")
+			} else {
+				other, peer = externalUnixPair(t)
+			}
+			pair := splicePair(t)
+			c, _, e := scriptedConn(t, 1024)
+			c.fd, c.r.send = pair[0], nil
+			t.Cleanup(c.r.pipe.shutdown)
+			if _, err := peer.Write([]byte("ab")); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := c.CopyFrom(io.LimitReader(other, 1)); n != 1 || err != nil {
+				t.Fatal(n, err)
+			}
+			var b [1]byte
+			if n, err := unix.Read(pair[1], b[:]); n != 1 || err != nil || b[0] != 'a' {
+				t.Fatal(n, err, b)
+			}
+			if _, err := io.ReadFull(other, b[:]); err != nil || b[0] != 'b' {
+				t.Fatal(err, b)
+			}
+			if !c.r.pipe.open || c.r.pipe.busy.Load() || e.Stats().MappedBytes != 0 {
+				t.Fatal("CopyFrom did not drain a splice pipe")
+			}
+			if _, err := unix.Write(pair[1], []byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			if err := other.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := c.CopyTo(other); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal(n, err)
+			}
+			if err := other.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := c.CopyTo(other); n != 1 || err != nil {
+				t.Fatal(n, err)
+			}
+			if _, err := io.ReadFull(peer, b[:]); err != nil || b[0] != 'x' {
+				t.Fatal(err, b)
+			}
+			if n, err := c.CopyTo(other); n != 0 || !errors.Is(err, unix.EAGAIN) {
+				t.Fatal(n, err)
+			}
+		})
+	}
+}
+
+func externalUnixPair(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var conns [2]net.Conn
+	for i, fd := range pair {
+		f := os.NewFile(uintptr(fd), "ddio-socket")
+		c, err := net.FileConn(f)
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		conns[i] = c
+	}
+	return conns[0], conns[1]
+}
+
+func TestCopyToSlowNetConn(t *testing.T) {
+	dst, peer := externalUnixPair(t)
+	raw, err := dst.(syscall.Conn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var filled int
+	if err := raw.Control(func(fd uintptr) { filled = fillSocket(t, int(fd)) }); err != nil {
+		t.Fatal(err)
+	}
+	in := splicePair(t)
+	c, _, _ := scriptedConn(t, 1024)
+	c.fd = in[0]
+	t.Cleanup(c.r.pipe.shutdown)
+	if _, err := unix.Write(in[1], []byte("payload")); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		n, err := c.CopyTo(dst)
+		if n != 7 && err == nil {
+			err = io.ErrShortWrite
+		}
+		done <- err
+	}()
+	// Wait for the source read while keeping the receiver completely full.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		n, err := unix.IoctlGetInt(in[0], unix.TIOCINQ)
+		if err != nil || time.Now().After(deadline) {
+			t.Fatal("source read stalled", n, err)
+		}
+		if n == 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	c.SetSession("available")
+	if c.r.pipe.busy.Load() {
+		t.Fatal("external write held the reactor pipe while waiting")
+	}
+	if _, err := unix.Write(in[1], []byte("next")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.CopyN(io.Discard, peer, int64(filled)); err != nil {
+		t.Fatal(err)
+	}
+	if err := receive(t, done); err != nil {
+		t.Fatal(err)
+	}
+	var got [7]byte
+	if _, err := io.ReadFull(peer, got[:]); err != nil || string(got[:]) != "payload" {
+		t.Fatal(string(got[:]), err)
+	}
+	if n, err := c.Read(got[:]); err != nil || n != 4 || string(got[:4]) != "next" {
+		t.Fatal(n, string(got[:]), err)
+	}
+}
 
 func TestCopyToFile(t *testing.T) {
 	in := splicePair(t)
