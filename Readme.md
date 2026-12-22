@@ -4,14 +4,20 @@
 [![Go CI](https://img.shields.io/github/actions/workflow/status/nyan233/ddio/ci.yml?branch=feature%2Freactor-v1&style=flat-square&label=Go%20CI)](https://github.com/nyan233/ddio/actions/workflows/ci.yml?query=branch%3Afeature%2Freactor-v1)
 [![MIT License](https://img.shields.io/badge/license-MIT-007D9C?style=flat-square)](LICENSE)
 
-**ddio 是一个 Go 网络事件库，支持 TCP、UDP 和 Unix 域流式套接字。** 已有协议解析器时，用 `OnRead` 接收可读通知，让自己的 Reader 决定读多少。想直接处理字节切片时，用 `OnData`。
+**ddio 是一个 Go 网络事件库，支持 TCP、UDP 和 Unix 域流式套接字。** 你可以让 ddio 读取数据，也可以只接收可读通知，用自己的 Reader 和协议解析器控制读取。
 
-每条连接固定在一个 Reactor 上，回调按顺序执行。业务 goroutine 可以在回调返回后写响应。流式连接优先直写，只有未发完的部分才进入分段写队列。
+| 使用场景 | 配置 | 谁来读取和处理 |
+| --- | --- | --- |
+| 直接处理字节或完整的 UDP 数据报 | [`OnData`](#接入-go-项目) | 默认由 Reactor 读取并调用回调 |
+| 已有 Reader，需要控制每次读多少 | [`OnRead`](#自定义读取) | Reactor 通知应用，应用调用 `c.Read` 或 `ReadFrom` |
+| 在 `OnData` 中执行耗时业务 | [`OnData` + `HandlerWorkers > 0`](#worker-模式) | 固定的 Worker 读取并串行处理同一连接的数据 |
 
-[快速开始](#快速开始) · [接入 Go 项目](#接入-go-项目) · [自定义读取](#自定义读取) · [Worker 模式](#worker-模式) · [写入与转发](#写入与积压) · [平台支持](#平台支持) · [容量实测](#容量实测) · [测试与文档](#测试与文档)
+每条连接固定在一个 Reactor 上。业务 goroutine 可以在读回调返回后写响应。流式连接优先直写，只有未发完的部分才进入分段写队列。
+
+[快速开始](#快速开始) · [连接与写入](#连接与写入) · [流式转发](#多段发送与流式转发) · [平台支持](#平台支持) · [容量实测](#容量实测) · [测试与文档](#测试与文档)
 
 > [!NOTE]
-> 本文对应 `feature/reactor-v1` 重构预览版。`v0.1.0` 使用旧接口，升级前请查看[迁移说明](docs/refactor.md#7-旧接口迁移)。
+> 本文对应 `feature/reactor-v1` 重构预览版。请按[接入说明](#接入-go-项目)安装指定提交。`v0.1.0` 使用旧接口，升级前请查看[迁移说明](docs/refactor.md#7-旧接口迁移)。
 
 ## 快速开始
 
@@ -34,10 +40,10 @@ Hello World!
 
 ## 接入 Go 项目
 
-在已有 Go 模块中，可以按提交号引入这版 API。在空目录试用时，先执行 `go mod init example.com/echo`。
+下面的命令安装包含 Worker 模式的[预览版提交](https://github.com/nyan233/ddio/commit/3e760fcf33ffcd93541fb6dbfd9b313594378eae)。已有 Go 模块可以直接执行。在空目录试用时，先执行 `go mod init example.com/echo`。
 
 ```sh
-go get github.com/nyan233/ddio@992bfeaec9ec
+go get github.com/nyan233/ddio@3e760fcf33ff
 ```
 
 将以下代码保存为 `main.go`，执行 `go run .`。同一个 Engine 在本机的 9000 端口分别监听 TCP 和 UDP，两者共用一个回显函数。
@@ -85,7 +91,7 @@ printf 'ping\n' | nc -u -w 1 127.0.0.1 9000
 
 ## 自定义读取
 
-配置 `OnRead` 后，ddio 将数据留在套接字中，省去每个 Reactor 的 `OnData` 读缓冲。保持 `HandlerWorkers` 为零，同时配置两种回调时只调用 `OnRead`。同一条连接只交给一个读取者。
+配置 `OnRead` 后，ddio 将数据留在套接字中，省去每个 Reactor 的 `OnData` 读缓冲。同一条连接只交给一个读取者。若同时注册 `OnRead` 和 `OnData`，ddio 只调用 `OnRead`。使用 `OnRead` 时必须保持 `HandlerWorkers = 0`，否则 `NewEngine` 会返回错误。
 
 假设 TCP 协议每帧固定 4 字节。把上例的 `MultiAddr` 改为 `[]string{"127.0.0.1:9000"}`，把 `Handler` 改为 `frameHandler()`，再将下面的函数添加到 `main.go`。
 
@@ -122,22 +128,29 @@ func frameHandler() ddio.Handler {
 
 ## Worker 模式
 
-默认 `HandlerWorkers = 0`，`Handler` 的回调都在所属 Reactor 上运行，适合快速分帧、解析协议等短任务。如果 `OnData` 会执行耗时业务，可以用固定数量的 Worker 隔离这些回调。上面的示例提交早于此功能，试用时请使用包含 [handler_worker.go](handler_worker.go) 的源码，将示例中的 `NewEngine` 调用改为以下写法。
+快速分帧、协议解析等短任务建议留在 Reactor 上，省去跨 goroutine 派发的开销。如果 `OnData` 需要等待业务处理，启用 Worker 后，Reactor 仍能处理其他连接、写积压和截止时间。
+
+将 [TCP 和 UDP 回显示例](#接入-go-项目)里的 `NewEngine` 调用替换为下面这段代码，重启后可以沿用同一组 `nc` 命令验证。
 
 ```go
 e, err := ddio.NewEngine(ddio.EngineConfig{
-	MultiAddr:        []string{"127.0.0.1:9000"},
+	MultiAddr:        []string{"127.0.0.1:9000", "udp4://127.0.0.1:9000"},
 	Handler:          ddio.Handler{OnData: echo},
-	HandlerWorkers:   8,
+	HandlerWorkers:   4,
 	HandlerQueueSize: 1024,
 	EpollOneShot:     true,
 })
 ```
 
-- **执行顺序**。`OnOpen` 和成功拨号的完成回调仍在 Reactor 执行。一个 Engine 的所有 Reactor 共享这些 Worker。每条连接按 `hash(fd) % HandlerWorkers` 固定到一个 Worker，由它读取并串行调用 `OnData` 和 `OnClose`。慢回调会延迟同一 Worker 上的其他连接。UDP 监听端所有发送方共用同一个 Worker。
-- **启动检查**。配置了 `OnRead` 时，`HandlerWorkers` 必须为零。`EpollOneShot` 默认关闭，开启时要求使用 Worker 且后端为 `Auto` 或 `Epoll`。`Auto` 选到其他后端时忽略这个优化。
-- **队列满时**。每个 Worker 的就绪队列默认容纳 1024 个任务。Reactor 暂停该连接的读通知，等队列有空位再派发，写入和截止时间继续处理。`e.Stats()` 中的 `QueuedHandlers` 统计已入队任务，`ParkedHandlers` 统计等待空位的任务。后者不受 `HandlerQueueSize` 限制，长时间阻塞会积累等待关闭的连接和会话。
-- **停止服务**。`Stop` 取消尚未执行的读取。已经进入的回调返回后，同一 Worker 执行 `OnClose`。`Wait` 和 `Close` 会等待 Worker 退出，只能在回调外调用。
+| 配置 | 默认值 | 作用 |
+| --- | --- | --- |
+| `HandlerWorkers` | `0` | 为零时回调在 Reactor 上运行。正数指定整个 Engine 共享的 Worker 数量，与 `OnRead` 互斥 |
+| `HandlerQueueSize` | `1024` | 每个 Worker 的就绪队列容量，按任务数计算 |
+| `EpollOneShot` | `false` | 启用 Worker 后可选 epoll LT + `EPOLLONESHOT`。要求后端为 `Auto` 或 `Epoll`，`Auto` 选到其他后端时忽略此项 |
+
+`OnOpen` 和成功拨号的完成回调仍在 Reactor 上执行。每个 socket 按 `hash(fd) % HandlerWorkers` 分配给固定的 Worker，由它复用读缓冲并串行调用 `OnData` 和 `OnClose`。慢回调会延迟同一 Worker 上的其他连接。一个 UDP 监听 socket 的所有发送方也共享这个 Worker。
+
+**队列满时**，Reactor 暂停对应连接的读通知，等有空位后再派发。`e.Stats()` 中的 `QueuedHandlers` 统计已入队的任务，`ParkedHandlers` 统计等待空位的任务。后者不受 `HandlerQueueSize` 限制，长时间阻塞会积累等待执行 `OnClose` 的连接和会话。详见 [Worker 调度](docs/refactor.md#worker-调度)。
 
 ## 连接与写入
 
@@ -152,7 +165,7 @@ Engine 默认创建 `runtime.GOMAXPROCS(0)` 个 Reactor，按轮询顺序分配�
 | 预置会话 | `DialWithSession` 和 `DialAsyncWithSession` 在 `OnOpen` 前设置会话，可用于区分主动拨号和接入的连接 |
 | 接管 TCP 连接 | Unix 系统上的 [`e.Attach`](attach_unix.go) 会接管并关闭传入的 `*net.TCPConn`，之后请使用返回的 `ddio.Conn` |
 | 设置截止时间 | 读或写的截止时间一旦到期，ddio 会关闭连接。用 `c.SetDeadline(time.Time{})` 取消两者 |
-| 停止服务 | 回调内用 `e.Stop()`，回调外用 `e.Wait()` 等待退出。`e.Close()` 会停止并等待 |
+| 停止服务 | 回调内用 `e.Stop()` 发起停止并取消未开始的读取。回调外用 `e.Wait()` 等待所有回调和 Worker 退出，或用 `e.Close()` 停止并等待 |
 
 ### 写入与积压
 
@@ -199,17 +212,18 @@ flowchart LR
 
 ## 容量实测
 
-在 [Linux 本机 TCP 测试](docs/preview.md#linux-本机-tcp-c1m)中，**100 万条连接同时在线，每轮 5,000 条活跃，服务端峰值 RSS 为 299.53 MiB**。500 万次回显全部校验通过，期间没有提前断连。
+在 [Linux TCP 百万连接测试](docs/preview.md#linux-本机-tcp-c1m)中，Reactor 本地执行 `OnData`，**100 万条连接同时在线，服务端峰值 RSS 为 299.53 MiB**。另一次 [Worker 测试](docs/preview.md#worker-模式验证)使用 4 个 Worker 和 `EPOLLONESHOT`，验证了 10 万条连接，峰值 RSS 为 41.81 MiB。
 
-下表是 2026 年 12 月 21 日的预览版记录，早于连接结构拆分。各次测试使用 4 个 Reactor，关闭两端 TCP 保活，每轮 5,000 条连接各发送 64 字节。峰值内存只统计服务端进程，不含客户端和内核套接字。
+各次测试使用 4 个 Reactor，关闭两端 TCP 保活，每轮 5,000 条活跃连接各发送 64 字节。峰值内存只统计服务端进程，不含客户端和内核套接字。
 
-| 测试环境 | 回调 | 在线连接 | 校验通过的回显 | 峰值内存 |
+| 测试环境 | 回调与执行方式 | 在线连接 | 校验通过的回显 | 峰值内存 |
 | --- | --- | ---: | ---: | ---: |
-| Linux ARM64 虚拟机 · epoll LT | `OnData` | 1,000,000 | 5,000,000 | 299.53 MiB RSS |
-| Windows 11 amd64 · IOCP | `OnData` | 500,000 | 650,000 | 451.69 MiB 工作集 |
-| Windows 11 amd64 · IOCP | `OnRead` | 100,000 | 250,000 | 117.50 MiB 工作集 |
+| Linux ARM64 虚拟机 · epoll LT | `OnData` · Reactor | 1,000,000 | 5,000,000 | 299.53 MiB RSS |
+| Linux ARM64 虚拟机 · epoll LT + OneShot | `OnData` · Worker | 100,000 | 250,000 | 41.81 MiB RSS |
+| Windows 11 amd64 · IOCP | `OnData` · Reactor | 500,000 | 650,000 | 451.69 MiB 工作集 |
+| Windows 11 amd64 · IOCP | `OnRead` · Reactor | 100,000 | 250,000 | 117.50 MiB 工作集 |
 
-Linux 测试全部走直写，未覆盖慢读积压。[Windows 测试](docs/preview.md#windows-iocp-容量测试)受本机提交额度限制，尚未完成百万连接验证。
+本地回调数据来自 2026 年 12 月 21 日连接结构拆分前的预览版，Worker 数据来自 12 月 22 日。两次 Linux 测试的负载规模和时长不同，均未触发写积压。[Windows 测试](docs/preview.md#windows-iocp-容量测试)受本机提交额度限制，尚未完成百万连接验证。
 
 - **大量长连接**可按[本地 TCP C1M 步骤](example/capacity/README.md)复现固定活跃集和轮换活跃集。GitHub CI 只验证根模块的正确性。
 - **单连接收发**可用 [TCP 回环基准](docs/preview.md#worker-模式验证)比较本地回调和 Worker 模式下的读取、回显与写积压。
