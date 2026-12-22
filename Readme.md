@@ -1,242 +1,223 @@
 # ddio
 
-ddio 是一个支持 TCP、UDP 和 Unix 域流式套接字的 Go 事件库。应用可以在可读时使用自己的 Reader，也可以直接接收字节切片。连接固定归属一个 Reactor，业务 goroutine 可以在读回调结束后继续写响应。
+[![Go 1.19+](https://img.shields.io/badge/Go-1.19%2B-007D9C?style=flat-square&logo=go&logoColor=white)](go.mod)
+[![Go CI](https://img.shields.io/github/actions/workflow/status/nyan233/ddio/ci.yml?branch=feature%2Freactor-v1&style=flat-square&label=Go%20CI)](https://github.com/nyan233/ddio/actions/workflows/ci.yml?query=branch%3Afeature%2Freactor-v1)
+[![MIT License](https://img.shields.io/badge/license-MIT-007D9C?style=flat-square)](LICENSE)
 
-本分支是重构预览版，连接与事件接口有不兼容变更。详细约定见[重构设计与验收标准](docs/refactor.md)，实测范围和待验证项见[预览版记录](docs/preview.md)。
+**ddio 是一个 Go 网络事件库，支持 TCP、UDP 和 Unix 域流式套接字。** 已有协议解析器时，用 `OnRead` 接收可读通知，让自己的 Reader 决定读多少。想直接处理字节切片时，用 `OnData`。
 
-## 快速试用
+每条连接固定在一个 Reactor 上，回调按顺序执行。业务 goroutine 可以在回调返回后写响应。流式连接优先直写，只有未发完的部分才进入分段写队列。
+
+[快速开始](#快速开始) · [接入 Go 项目](#接入-go-项目) · [自定义读取](#自定义读取) · [写入与转发](#写入与积压) · [平台支持](#平台支持) · [容量实测](#容量实测) · [LittleRPC 接入](integration/littlerpc/README.md)
+
+> [!NOTE]
+> 本文对应 `feature/reactor-v1` 重构预览版。`v0.1.0` 使用旧接口，升级前请查看[迁移说明](docs/refactor.md#7-旧接口迁移与-littlerpc-接入)。
+
+## 快速开始
+
+使用 Go 1.19 或更高版本，从源码启动 [HTTP 示例](example/http-echo/)。请确保本机 8080 端口空闲。
 
 ```sh
+git clone --depth 1 --branch feature/reactor-v1 https://github.com/nyan233/ddio.git
+cd ddio
 go run ./example/http-echo
 ```
 
-另开终端执行 `curl http://127.0.0.1:8080/`，应收到 `Hello World!`。示例只处理无请求体的 HTTP GET。带 pprof 的版本通过 `go run ./example/http-echo-pprof` 启动，诊断端口绑定在 `127.0.0.1:9090`。
+另开一个终端发起请求。
 
-## 最小 TCP 回显
+```console
+$ curl http://127.0.0.1:8080/
+Hello World!
+```
+
+示例只处理无请求体的 HTTP GET。[处理代码](example/internal/echo/server.go) 展示了如何保存不完整的请求头，以及如何在一次回调里处理多条请求。
+
+## 接入 Go 项目
+
+在已有 Go 模块中，可以按提交号引入这版 API。在空目录试用时，先执行 `go mod init example.com/echo`。
+
+```sh
+go get github.com/nyan233/ddio@992bfeaec9ec
+```
+
+将以下代码保存为 `main.go`，执行 `go run .`。同一个 Engine 在本机的 9000 端口分别监听 TCP 和 UDP，两者共用一个回显函数。
 
 ```go
 package main
 
 import (
-    "log"
+	"log"
 
-    "github.com/nyan233/ddio"
+	"github.com/nyan233/ddio"
 )
 
+func echo(c ddio.Conn, p []byte) {
+	if _, err := c.Write(p); err != nil {
+		log.Print(err)
+	}
+}
+
 func main() {
-    engine, err := ddio.NewEngine(ddio.EngineConfig{
-        MultiAddr: []string{"127.0.0.1:9000"},
-        Handler: ddio.Handler{
-            OnData: func(c ddio.Conn, p []byte) {
-                if _, err := c.Write(p); err != nil {
-                    log.Print(err)
-                }
-            },
-        },
-    })
-    if err != nil {
-        log.Fatal(err)
-    }
-    log.Printf("listening on %v with %s", engine.Addrs(), engine.Backend())
-    if err := engine.Wait(); err != nil {
-        log.Fatal(err)
-    }
+	e, err := ddio.NewEngine(ddio.EngineConfig{
+		MultiAddr: []string{"127.0.0.1:9000", "udp4://127.0.0.1:9000"},
+		Handler:   ddio.Handler{OnData: echo},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("listening on %v (%s)", e.Addrs(), e.Backend())
+	if err := e.Wait(); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
-- `NewEngine` 直接启动监听。省略 `MultiAddr` 可创建纯客户端。同一个 Engine 也可同时监听和拨号。
-- 回调和拨号返回的 `ddio.Conn` 有三种具体类型，分别为 `*ddio.TCPConn`、`*ddio.UnixSocketConn` 和 `*ddio.UDPConn`。旧代码若将 Unix 连接断言为 `*ddio.TCPConn`，请改用 `*ddio.UnixSocketConn`。通用读写可直接使用 `ddio.Conn`。
-- Unix 上，接入和拨号直接把原生非阻塞套接字交给 Reactor，无需复制描述符。仅 `Attach` 接管外部 `*net.TCPConn` 时需要复制描述符并关闭原连接对象，调用后请使用返回的 `Conn`。
-- Windows 上 `OnRead` 和 `OnData` 默认都使用 IOCP。可通过 `EngineConfig{Backend: ddio.Poll}` 显式选择 WSAPoll。自动选择时，若系统不支持 IOCP，会回退到 WSAPoll。
-- Unix 上接入和拨出的 TCP 连接默认开启保活，在系统支持时设置 15 秒空闲时间、15 秒探测间隔和 9 次探测。设置 `EngineConfig.DisableKeepAlive` 可关闭这些连接的 TCP 保活，适用于业务已有心跳或需要测量纯空闲连接的场景。`Attach` 保留原连接设置。Windows 原生套接字默认关闭保活。
-- `OnRead` 优先。回调中自行调用非阻塞 `Read`，暂时无数据会返回 `EAGAIN`。仅配置 `OnData` 时，同一 Reactor 复用一块缓冲，跨回调保留数据必须复制。TCP 和 Unix 流由应用负责分帧。
-- 流式连接的 `Write` 可并发调用。成功返回后可立即复用输入，未发送的后缀由库持有。达到积压上限会关闭该连接并返回 `ErrWriteBufferFull`。关闭会丢弃待发数据。
-- 同一条连接的回调串行执行。耗时业务移交给工作线程。回调内可调用 `Conn.Close` 或 `Engine.Stop`，在循环外使用 `Engine.Wait` 或 `Engine.Close` 等待退出。
-- 每条连接的 Session 固定为首次非空写入的具体类型，含拨号时传入的初值。可以在 `OnOpen` 存入 Parser 指针，后续直接读取或替换同类型指针。换类型会触发 `panic`。`SetSession(nil)` 将会话重置为该类型的零值，指针类型请在类型断言后判断是否为 `nil`。
-- 通过 `Engine.Stats()` 查看连接数、排队字节、直写次数、映射容量等。使用 `Engine.Trim()` 回收整组空闲页。
+装有 `nc` 时，在另一个终端运行以下命令，两次都应收到 `ping`。
 
-## UDP 监听和拨号
+```sh
+printf 'ping\n' | nc -w 1 127.0.0.1 9000
+printf 'ping\n' | nc -u -w 1 127.0.0.1 9000
+```
 
-`MultiAddr`、`Dial`、`DialWithSession`、`DialAsync` 和 `DialAsyncWithSession` 都接受 `udp://`、`udp4://`、`udp6://`，例如 `udp://:9000`、`udp4://127.0.0.1:9000` 和 `udp6://[::1]:9000`。可以和 TCP、Unix 地址混用。省略协议时仍按 TCP 解析 `host:port`。
+- **TCP 和 Unix 流**每次交付一段字节。一次回调可能只包含半条消息，也可能包含多条，应用负责分帧。
+- **UDP** 每次交付一个完整数据报，包括空报文。回调里的 `c.Write` 会回复当前发送方。所有发送方共享监听 socket 的 ID、Session 和截止时间，**调用 `c.Close()` 会关闭整个 UDP 监听**。
+- **缓冲区**由 Reactor 复用。`p` 只在 `OnData` 返回前有效，可以直接传给 `Write`。若要交给其他 goroutine 处理，先用 `append([]byte(nil), p...)` 复制。
 
-下面用同一个 Engine 监听并拨号。通过 Session 区分拨号端和监听端。
+## 自定义读取
+
+配置 `OnRead` 后，ddio 将数据留在套接字中，省去每个 Reactor 的 `OnData` 读缓冲。两者同时配置时只调用 `OnRead`。同一条连接只交给一个读取者。
+
+假设 TCP 协议每帧固定 4 字节。把上例的 `MultiAddr` 改为 `[]string{"127.0.0.1:9000"}`，把 `Handler` 改为 `frameHandler()`，再将下面的函数添加到 `main.go`。
 
 ```go
-reply := make(chan string, 1)
-engine, err := ddio.NewEngine(ddio.EngineConfig{
-    MultiAddr: []string{"udp4://127.0.0.1:0"},
-    Handler: ddio.Handler{OnData: func(c ddio.Conn, p []byte) {
-        if c.Session() == "client" {
-            reply <- string(p)
-            return
-        }
-        if _, err := c.Write(p); err != nil {
-            log.Printf("reply to %v failed, %v", c.RemoteAddr(), err)
-        }
-    }},
-})
-if err != nil {
-    log.Fatal(err)
-}
-defer engine.Close()
-
-ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-defer cancel()
-c, err := engine.DialWithSession(ctx, "udp4://"+engine.Addrs()[0].String(), "client")
-if err != nil {
-    log.Fatal(err)
-}
-if _, err := c.SendMsg([]byte("hello "), []byte("udp")); err != nil {
-    log.Fatal(err)
-}
-select {
-case msg := <-reply:
-    log.Print(msg) // hello udp
-case <-ctx.Done():
-    log.Print(ctx.Err())
+func frameHandler() ddio.Handler {
+	type frame struct {
+		buf  [4]byte
+		used int
+	}
+	return ddio.Handler{
+		OnOpen: func(c ddio.Conn) { c.SetSession(new(frame)) },
+		OnRead: func(c ddio.Conn) {
+			f := c.Session().(*frame)
+			n, _ := c.Read(f.buf[f.used:])
+			f.used += n
+			if f.used == len(f.buf) {
+				echo(c, f.buf[:])
+				f.used = 0
+			}
+		},
+	}
 }
 ```
 
-- 每个监听地址对应一个 `*ddio.UDPConn`，固定归属一个 Reactor。`OnOpen`、`OnClose` 和 `Stats().Connections` 按 socket 计算。所有发送方共用 ID、Session 和 deadline，**调用 `Close` 会关闭整个监听 socket**。
-- `OnData` 每次收到一条完整报文，包括空报文。首次收包时 Reactor 将共享缓冲区容量扩展到至少 64 KiB。回调中的 `RemoteAddr()`、`Write` 和 `SendMsg` 指向这条报文的发送方，可保留 `c` 异步回复。跨回调使用 `p` 仍需复制。
-- Linux 和 macOS 的 `OnData` 分别使用非阻塞 `recvmmsg` 和 `recvmsg_x`。每次就绪只读一批已有报文，逐包回调，不等待凑满。每批从 2 包起，满批后逐步翻倍，最多 32 包。每个处理 UDP 的 Reactor 复用这组缓冲区，按每包 64 KiB 计算最多 2 MiB。其他平台保持单包接收。
-- macOS 的 [`recvmsg_x` 是 Apple 私有接口](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/socket_private.h#L712-L741)。首次收包时尝试批量读取，系统返回不支持或权限不足时，当前 Reactor 回退到 `recvmsg`。如需完全禁用该接口，构建时加 `-tags ddio_no_recvmsg_x`。iOS 始终使用单包接收。
-- `OnRead` 由应用逐包读取，ddio 不会预先取包。可用 `pc := c.(net.PacketConn)`，通过 `n, from, err := pc.ReadFrom(buf)` 获取来源，再用 `pc.WriteTo(buf[:n], from)` 回复。缓冲区过小时返回已读前缀和 `io.ErrShortBuffer`，报文剩余部分会被丢弃。监听 socket 在 `OnOpen` 和 `OnRead` 中没有默认对端，直接 `Write` 会返回 `EDESTADDRREQ`。
-- UDP 拨号只在本机关联对端，成功时对端可能尚未监听。拨号端使用 `Read`、`Write` 即可收发，调用 `WriteTo` 会返回 `net.ErrWriteToConnected`。
-- 每次 `Write`、`WriteTo` 或 `SendMsg` 只发送一条报文。UDP 直接发送，暂时不可写时返回 `EAGAIN`，报文过大时返回 `EMSGSIZE`。这两种情况都不会关闭 socket。UDP 不使用流式写队列，`CopyFrom` 和 `CopyTo` 返回 `EOPNOTSUPP`。
+重启示例后，分两次发送一帧。先发 `pi`，解析器会保留这两个字节。再发 `ng`，服务端才回显 `ping`。一次到达多帧时，这个回调每次只读一帧，剩余数据会再次触发通知。
 
-## 流式连接的 CopyFrom、CopyTo 和 SendMsg
+```sh
+{ printf 'pi'; sleep 1; printf 'ng'; } | nc -w 2 127.0.0.1 9000
+```
 
-以当前连接为参照，`c.CopyFrom(r)` 从 `io.Reader` 读取并发往对端，`c.CopyTo(w)` 把对端发来的数据写给 `io.Writer`。ddio 根据实际类型和后端选择传输方式。
+- `Read` 是非阻塞的。暂时无数据时返回 `EAGAIN`，可以直接从回调返回。流读到 EOF 或发生不可恢复的错误时，ddio 会关闭连接并将原因交给 `OnClose`。
+- `SetSession` 首次存入非空值后，具体类型固定。可替换同类型的解析器指针，改存其他类型会触发 `panic`。`SetSession(nil)` 重置为该类型的零值，指针需在类型断言后判空。`OnClose` 仍能读到会话，回调结束后 `Session()` 返回 `nil`。
+- UDP 监听端自读时，通过 `c.(net.PacketConn)` 的 `ReadFrom` 获取发送方，再用 `WriteTo` 回复。缓冲区过小会返回 `io.ErrShortBuffer` 并丢弃该报文的剩余部分。
 
-| 用法 | 语义 | 数据路径 |
+## 连接与写入
+
+Engine 默认创建 `runtime.GOMAXPROCS(0)` 个 Reactor，按轮询顺序分配新连接。同一 Reactor 上的连接共用事件循环，耗时业务应交给其他 goroutine。
+
+`MultiAddr` 和拨号方法都接受 `host:port`、`tcp://`、`udp://`、`udp4://`、`udp6://` 和 `unix://` 地址。省略协议时，`host:port` 按 TCP 处理。
+
+| 任务 | 用法 |
+| --- | --- |
+| 主动建连 | 省略 `MultiAddr` 可创建纯客户端。`e.Dial(ctx, addr)` 会等到 `OnOpen` 返回。UDP 拨号只设置默认对端 |
+| 在回调中建连 | 用 `e.DialAsync(ctx, addr, done)`。建连成功后依次调用 `OnOpen`、`done`，随后才派发读事件。提交失败时直接返回错误，不调用 `done` |
+| 预置会话 | `DialWithSession` 和 `DialAsyncWithSession` 在 `OnOpen` 前设置会话，可用于区分主动拨号和接入的连接 |
+| 接管 TCP 连接 | Unix 系统上的 [`e.Attach`](attach_unix.go) 会接管并关闭传入的 `*net.TCPConn`，之后请使用返回的 `ddio.Conn` |
+| 设置截止时间 | 读或写的截止时间一旦到期，ddio 会关闭连接。用 `c.SetDeadline(time.Time{})` 取消两者 |
+| 停止服务 | 回调内用 `e.Stop()`，回调外用 `e.Wait()` 等待退出。`e.Close()` 会停止并等待 |
+
+### 写入与积压
+
+TCP 和 Unix 流按写入顺序发送。每次 `Write` 最多尝试发送 4 次，旧数据排在新数据前面。写入成功表示 ddio 已接收数据，调用方可以复用输入。立即关闭连接会丢弃尚未发出的数据。
+
+```mermaid
+flowchart LR
+    W["Write / SendMsg"] --> T["按顺序发送"]
+    T -->|全部发出| D["直接返回"]
+    T -->|仍有剩余| L{"达到积压上限？"}
+    L -->|否| Q["剩余字节入队"] --> R["Reactor 续写"]
+    L -->|是| C["关闭连接"]
+```
+
+- **单连接积压**由 `MaxWriteBufferSize` 限制，默认 16 MiB。达到上限时返回 `ddio.ErrWriteBufferFull` 并关闭该连接。
+- **写队列内存**优先从 Reactor 本地池分配，不够时向全局池申请。每个 Engine 的 `PoolSize` 默认为 256 MiB，限制池中数据区的容量。用 `e.Stats()` 查看排队字节和映射容量，用 `e.Trim()` 回收空闲内存组。
+- **UDP** 直接发送，每次写入一条报文。暂时不可写时返回 `EAGAIN`，由应用决定是否重试。报文超过系统允许的大小时可能返回 `EMSGSIZE`。
+
+### 多段发送与流式转发
+
+| 调用 | 适用场景 |
+| --- | --- |
+| `c.SendMsg(header, body)` | 分开传入包头和正文，按顺序一次提交。UDP 会合成一条报文 |
+| `c.CopyFrom(file)` | 从文件当前偏移发送。可用 `io.LimitReader` 限制长度。支持的平台优先使用 `sendfile` 或 Windows Server 的 `TransmitFile` |
+| `src.CopyTo(dst)` 或 `dst.CopyFrom(src)` | 在源连接的 `OnRead` 中转发一轮，最多读取 64 KiB。Linux 满足条件时使用 `splice` |
+| `c.CopyTo(file)` | 将本轮读到的数据写入文件。Linux 可使用 `splice` |
+
+`CopyFrom` 和 `CopyTo` 只适用于流，支持与外部 `net.Conn` 转发。磁盘和外部连接的 I/O 可能阻塞。发送文件时，排队的文件区间也计入积压，须保持内容稳定直到对端读完。详见[传输路径与回退条件](docs/refactor.md#45-文件区间管道与分散写)。
+
+## 平台支持
+
+| 平台 | 默认事件后端 | UDP 的 `OnData` 接收路径 |
 | --- | --- | --- |
-| `c.CopyFrom(file)` | 从普通文件的当前游标发送至文件末尾，游标随已接受的字节数推进 | Linux、macOS、FreeBSD 和 DragonFly BSD 优先使用 `sendfile`。Windows Server 的 IOCP 优先使用 `TransmitFile`。其他情况分块读取发送 |
-| `src.CopyTo(dst)` 或 `dst.CopyFrom(src)` | 在 `src` 的 `OnRead` 里转发到另一条 ddio 连接 | Linux 优先用 `splice`。管道忙、目标有积压或平台不支持时，直接读入目标写队列的内存段 |
-| `c.CopyFrom(other)` 或 `c.CopyTo(other)` | 与外部 `net.Conn` 转发一轮，最多读取 64 KiB，允许短读 | Linux 上的 `*net.TCPConn` 和流式 `*net.UnixConn` 优先用 `splice`。其他平台及包装连接使用原有的 `Read`、`Write` |
-| `c.CopyTo(file)` | 从当前连接接收数据并写入文件 | Linux 优先用 `splice`，其他情况用缓冲区中转 |
-| `c.SendMsg(header, body, trailer)` | 一次提交多段 `[]byte`，返回后即可复用输入 | Unix 用 `sendmsg`，Windows 用 `WSASend`，省去应用层拼包。只复制未发完的后缀。未启用 Linux `MSG_ZEROCOPY` |
+| Linux、Android | epoll，水平触发（LT） | `recvmmsg` 批量接收 |
+| macOS | kqueue | `recvmsg_x` 批量接收 |
+| iOS、FreeBSD、OpenBSD、NetBSD、DragonFly BSD | kqueue | 逐包接收 |
+| Windows | IOCP | 逐包接收 |
+| 其他已适配的 Unix 系统 | poll | 逐包接收 |
 
-发送文件区间可以组合 `Seek` 和 `io.LimitReader`，仍能使用文件传输优化。
+原生后端不可用时，自动模式回退到 poll，Windows 使用 WSAPoll。可将 `EngineConfig.Backend` 设为 `ddio.Poll`，也可用 `e.Backend()` 查看实际后端。各平台的原生测试和交叉编译情况见[验证范围](docs/preview.md#验证范围)。
 
-```go
-func sendRange(c ddio.Conn, f *os.File, offset, count int64) (int64, error) {
-    if _, err := f.Seek(offset, io.SeekStart); err != nil {
-        return 0, err
-    }
-    return c.CopyFrom(io.LimitReader(f, count))
-}
-```
+- **批量收包**每次只取已经到达的数据报，最多 32 条，随后逐包回调。macOS 的 [`recvmsg_x`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/socket_private.h#L712-L741) 是私有接口，不可用时回退到单包接收。构建时加 `-tags ddio_no_recvmsg_x` 可禁用该接口。
+- **Unix 域套接字**支持 `unix:///run/myapp/ddio.sock` 这样的流式地址。请使用应用独占的目录，路径已存在时绑定失败。Linux 和 Android 还支持 `unix://@name` 抽象地址。Windows 后端暂不支持 Unix 域套接字。
 
-- 文件可在 `CopyFrom` 返回后关闭。对端读完前请保持发送区间的内容不变。请勿并发移动同一文件游标。
-- 发往 ddio 连接的数据与 `Write` 共用 FIFO 队列。成功表示 ddio 已接收数据。立即 `Close` 会丢弃积压。排队的文件和管道字节都计入 `MaxWriteBufferSize`，默认 16 MiB。大文件请分段并控制在途数据量，达到上限会关闭连接。
-- 普通 `Reader` 按 `io.Copy` 语义复制至 EOF 或出错，分多次写入时其他并发写可能穿插。磁盘 I/O 和调用方提供的 `Reader`、`Writer` 都可能阻塞，耗时操作应移出 Reactor。
-- 以 ddio 连接为输入时，每次最多读取 64 KiB，允许短读。暂时无数据返回 `EAGAIN`，等下一次 `OnRead` 即可。读到 `io.EOF` 时 ddio 关闭源连接。
-- 外部 `net.Conn` 的所有权、关闭和超时设置由调用方管理。外部读写可能等到 deadline，避免在 Reactor 上等待慢连接。TLS、`net.Pipe` 和自定义包装器沿用自身读写逻辑。可用 `c.CopyFrom(io.LimitReader(other, n))` 限制单轮读取量。
-- 从连接转发到 ddio 时返回源端已消费的字节数，即使目标写入失败也不能重读。向外部连接或普通 `Writer` 转发时返回实际写入量。短写且未报告错误时返回 `io.ErrShortWrite`。写入失败后，源端已读出的数据无法回退。
+## 容量实测
 
-下面的回调用于单向转发。源连接只交给一个读取者。
+在 [Linux 本机 TCP 测试](docs/preview.md#linux-本机-tcp-c1m)中，**100 万条连接同时在线，每轮 5,000 条活跃，服务端峰值 RSS 为 299.53 MiB**。500 万次回显全部校验通过，期间没有提前断连。
 
-```go
-func relay(dst ddio.Conn) func(ddio.Conn) {
-    return func(src ddio.Conn) {
-        n, err := src.CopyTo(dst)
-        if err == nil || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EINTR) || errors.Is(err, io.EOF) {
-            return
-        }
-        log.Printf("relay stopped after consuming %d bytes this round, err=%v", n, err)
-        src.Close()
-    }
-}
-```
+下表是 2026 年 12 月 21 日的预览版记录，早于连接结构拆分。各次测试使用 4 个 Reactor，关闭两端 TCP 保活，每轮 5,000 条连接各发送 64 字节。峰值内存只统计服务端进程，不含客户端和内核套接字。
 
-## Unix 域套接字
+| 测试环境 | 回调 | 在线连接 | 校验通过的回显 | 峰值内存 |
+| --- | --- | ---: | ---: | ---: |
+| Linux ARM64 虚拟机 · epoll LT | `OnData` | 1,000,000 | 5,000,000 | 299.53 MiB RSS |
+| Windows 11 amd64 · IOCP | `OnData` | 500,000 | 650,000 | 451.69 MiB 工作集 |
+| Windows 11 amd64 · IOCP | `OnRead` | 100,000 | 250,000 | 117.50 MiB 工作集 |
 
-Unix 系统上可以把 TCP 和 Unix 地址放在同一个 `MultiAddr` 中，共用 Reactor 和回调。两种流式连接各自维护有序写队列，支持彼此间的 `CopyFrom` 和 `CopyTo`。以下示例假设应用已经创建了自己的运行目录。
+Linux 测试全部走直写，未覆盖慢读积压。[Windows 测试](docs/preview.md#windows-iocp-容量测试)受本机提交额度限制，尚未完成百万连接验证。
 
-```go
-const endpoint = "unix:///run/myapp/ddio.sock"
+- **大量长连接**可按[本地 TCP C1M 步骤](example/capacity/README.md)复现固定活跃集和轮换活跃集。GitHub CI 只验证根模块的正确性。
+- **高频 RPC** 的评估见 [LittleRPC 互通测试和小包基准](integration/littlerpc/README.md)。适配器在独立 Go 模块中，可分别切换客户端和服务端。启用自读前请查看 [Reader 兼容性说明](integration/littlerpc/README.md#onread-验证)。
 
-server, err := ddio.NewEngine(ddio.EngineConfig{
-    MultiAddr: []string{"127.0.0.1:9000", endpoint},
-    Handler: ddio.Handler{OnData: func(c ddio.Conn, p []byte) {
-        if _, err := c.Write(p); err != nil {
-            log.Print(err)
-        }
-    }},
-})
-if err != nil {
-    log.Fatal(err)
-}
-defer server.Close()
+## 测试与文档
 
-// client 为已配置读回调的客户端 Engine。
-conn, err := client.Dial(ctx, endpoint)
-if err != nil {
-    log.Fatal(err)
-}
-defer conn.Close()
-```
-
-- 监听和四种拨号方法都接受 `unix:///绝对路径`、裸绝对路径和 `unix://相对路径`。路径按字面值处理。Linux 和 Android 还可用 `unix://@name` 或 `@name` 访问抽象地址，不产生文件。
-- `Addrs()`、`LocalAddr()` 和 `RemoteAddr()` 对 Unix 连接返回独立的 `*net.UnixAddr` 快照。可用 `addr.Network() == "unix"` 判断连接类型。
-- 文件路径已存在时绑定失败。引擎关闭或启动回滚时会核对文件身份，仅清理自己创建且未被替换的 socket 节点。请使用应用独占的目录。进程异常退出后可能需要自行处理残留节点。
-- 当前支持 `SOCK_STREAM`。Windows 后端暂不支持 Unix 域套接字。TCP 保活和 `TCP_NODELAY` 仅对 TCP 生效。
-
-## 客户端拨号
-
-`Dial(ctx, addr)` 和 `DialWithSession(ctx, addr, state)` 会等待建连和 `OnOpen` 返回。在同一 Engine 的回调里请用 `DialAsync` 或 `DialAsyncWithSession`，让 Reactor 继续处理事件。
-
-```go
-ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-err := engine.DialAsync(ctx, "127.0.0.1:9000", func(c ddio.Conn, err error) {
-    defer cancel()
-    if err != nil {
-        log.Print(err)
-        return
-    }
-    if _, err := c.Write([]byte("hello")); err != nil {
-        log.Print(err)
-    }
-})
-if err != nil {
-    cancel()
-    log.Print(err)
-}
-```
-
-- 直接返回错误表示请求未提交，不会执行完成回调。提交成功后，完成回调恰好执行一次。失败时收到 `(nil, err)`。回调应尽快返回。
-- `DialAsyncWithSession(ctx, addr, state, done)` 在 `OnOpen` 前设置 Session。成功时，所属 Reactor 依次调用 `OnOpen`、`done(c, nil)`，之后才处理首个读事件。建连成功后取消 `ctx` 不会关闭连接。
-- TCP 拨号时，Windows 默认由 IOCP 接收 `ConnectEx` 完成通知。Unix 和显式选择的 WSAPoll 使用非阻塞 `connect`，在收到可写或错误事件后检查 `SO_ERROR`。域名解析在 Reactor 外执行。
-
-## 从旧版迁移
-
-- 自行实现 `ddio.Conn` 的适配器和测试替身需要补上 `CopyFrom`、`CopyTo` 和 `SendMsg`。转发时直接传入 ddio 返回的连接，以便选择平台支持的优化路径。
-- 默认轮询时将 `EngineConfig.Balance` 留空。`RoundBalanced` 和 `Balanced.Name()` 已移除，自定义均衡器只需实现 `Target(reactors, fd int) int`。
-- 旧的 `ddio/container` 包、`MemoryPool`、`NewBufferPool` 和常量 `DEFAULT_BLOCK`、`DEFAULT_POOL_SIZE` 已移除。引擎自行管理写队列，通过 `EngineConfig.PoolSize` 限制容量。应用独立使用的缓冲区需自行管理。
-
-## 测试与接入
+在仓库根目录运行测试和微基准。UDP 基准每轮逐包发送 1、8 或 32 个 128 字节数据报，等全部回调完成后再发下一轮。
 
 ```sh
 go test ./...
 go test -race ./...
-go test -run '^$' -bench BenchmarkPoolFIFO -benchmem .
-# 逐包发送，每轮发送 1、8 或 32 个 128 字节数据报，等待全部 OnData 回调
-go test -run '^$' -bench '^BenchmarkUDPReceivePerPacket$' -benchmem -count=5 .
-# macOS 对照组，关闭批量接收
-go test -tags ddio_no_recvmsg_x -run '^$' -bench '^BenchmarkUDPReceivePerPacket$' -benchmem -count=5 .
-# Linux 发送端启用 UDP_SEGMENT
-go test -run '^$' -bench '^BenchmarkUDPReceive$' -benchmem -count=5 .
+go test -run '^$' -bench '^(BenchmarkPoolFIFO|BenchmarkUDPReceivePerPacket)$' -benchmem .
 ```
 
-[GitHub Actions](.github/workflows/ci.yml) 在 Linux、macOS 和 Windows 上运行根模块的原生测试和竞态检测，另在 Linux 验证 Go 1.19 兼容性并用 Go 1.25 运行 `go vet`。[TCP C1M 容量测试](example/capacity/README.md) 仅在本地按需运行。
+[接口定义](interface.go) · [配置与默认值](config.go) · [Reactor 设计](docs/refactor.md) · [CI 配置](.github/workflows/ci.yml) · [带 pprof 的示例](example/http-echo-pprof/)
 
-[LittleRPC 适配模块](integration/littlerpc/README.md) 单独管理依赖与测试。使用 `ddio_tcp` 可以分别切换客户端或服务端。
+<details>
+<summary>从旧版或早期预览版迁移</summary>
 
-## Thanks
-感谢这些项目，本项目的一些想法从这些项目借鉴
-- [evio](https://github.com/tidwall/evio)
-- [eviop](https://github.com/Allenxuxu/eviop)
-- [gnet](https://github.com/panjf2000/gnet)
-- [easygo](https://github.com/mailru/easygo)
-- [nbio](https://github.com/lesismal/nbio)
+- 通过 `ddio.Conn` 处理通用读写。具体类型为 `*ddio.TCPConn`、`*ddio.UnixSocketConn` 和 `*ddio.UDPConn`。Unix 流的类型断言需要相应调整。
+- 自定义连接适配器和测试替身需实现 `CopyFrom`、`CopyTo` 和 `SendMsg`。自定义均衡器只需实现 `Target(reactors, fd int) int`，默认轮询时将 `Balance` 留空。
+- 旧版 `ddio/container` 和 `MemoryPool` 已移除。引擎管理写队列内存，业务缓冲由应用自行管理。其余接口见[迁移对照表](docs/refactor.md#7-旧接口迁移与-littlerpc-接入)。
+
+</details>
+
+## 致谢与许可
+
+ddio 的设计借鉴了 [evio](https://github.com/tidwall/evio)、[eviop](https://github.com/Allenxuxu/eviop)、[gnet](https://github.com/panjf2000/gnet)、[easygo](https://github.com/mailru/easygo) 和 [nbio](https://github.com/lesismal/nbio)。
+
+采用 [MIT 许可证](LICENSE)。
