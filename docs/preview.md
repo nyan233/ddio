@@ -17,16 +17,15 @@
 
 Unix 通过匿名映射提供写队列的数据区，Windows 使用 VirtualAlloc。首版只回收完全空闲的组。[回归测试](../pool_test.go) 直接验证写队列内存池的块隔离、首块复用、整组回收与跨 Reactor 调剂。
 
-旧版的 `NewEngine(listener, config)`、`WriteBytes`、`TakeReadBytes` 和裸 Poller 等接口发生了不兼容变更。迁移时参考 [README](../Readme.md) 和[接入说明](refactor.md#7-旧接口迁移与-littlerpc-接入)。
+旧版的 `NewEngine(listener, config)`、`WriteBytes`、`TakeReadBytes` 和裸 Poller 等接口发生了不兼容变更。迁移时参考 [README](../Readme.md) 和[旧接口迁移](refactor.md#7-旧接口迁移)。
 
 ## 验证范围
 
 - [GitHub Actions](../.github/workflows/ci.yml) 仅验证 ddio 根模块。Linux、macOS、Windows 使用 Go 1.25.x 运行原生单测与竞态检测。Linux 另跑 `go vet ./...` 和 Go 1.19.x 单测。压测需要显式启用 `c1m` 构建标签和运行参数。
 - macOS ARM64 运行 kqueue 和 poll。根模块常规测试、竞态测试各三轮，另跑 `go vet ./...`。慢读用例排队后立即重用 8 MiB 输入，并追加后缀，验证字节顺序、写监听切换次数与回收。
-- Linux ARM64 在隔离容器内运行 epoll LT 和 poll，根包三轮，HTTP 分片与流水线测试、LittleRPC 常规互通测试通过。
+- Linux ARM64 在隔离容器内运行 epoll LT 和 poll，根包三轮测试以及 HTTP 分片与流水线测试通过。
 - Windows 的 `OnRead` 和 `OnData` 默认都走 IOCP。Windows 原生测试覆盖了延迟读取、逐字节读取和显式选择 WSAPoll。慢读用例限制接收窗口，并按 64 KiB 分块写入，确保写队列出现积压。
 - Windows amd64 和 386、Linux amd64 和 386、Android arm64、FreeBSD、OpenBSD、NetBSD、DragonFly BSD 和 Solaris amd64 交叉构建通过。iOS arm64 只编译核心库，示例可执行文件需要外部链接。
-- [LittleRPC 模块](../integration/littlerpc/README.md) 在 macOS 上通过四种服务端和客户端排列，以及应用 Reader 临时修复后的自读用例。Linux 下双端均为 `nbio_tcp` 时，竞态检测能复现 LittleRPC 服务端 `onOpen` 和 `onClose` 对会话状态的并发访问。该独立模块单独测试，LittleRPC 的默认后端保持不变。
 
 ## Worker 模式验证
 

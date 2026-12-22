@@ -8,10 +8,10 @@
 
 每条连接固定在一个 Reactor 上，回调按顺序执行。业务 goroutine 可以在回调返回后写响应。流式连接优先直写，只有未发完的部分才进入分段写队列。
 
-[快速开始](#快速开始) · [接入 Go 项目](#接入-go-项目) · [自定义读取](#自定义读取) · [Worker 模式](#worker-模式) · [写入与转发](#写入与积压) · [平台支持](#平台支持) · [容量实测](#容量实测) · [LittleRPC 接入](integration/littlerpc/README.md)
+[快速开始](#快速开始) · [接入 Go 项目](#接入-go-项目) · [自定义读取](#自定义读取) · [Worker 模式](#worker-模式) · [写入与转发](#写入与积压) · [平台支持](#平台支持) · [容量实测](#容量实测) · [测试与文档](#测试与文档)
 
 > [!NOTE]
-> 本文对应 `feature/reactor-v1` 重构预览版。`v0.1.0` 使用旧接口，升级前请查看[迁移说明](docs/refactor.md#7-旧接口迁移与-littlerpc-接入)。
+> 本文对应 `feature/reactor-v1` 重构预览版。`v0.1.0` 使用旧接口，升级前请查看[迁移说明](docs/refactor.md#7-旧接口迁移)。
 
 ## 快速开始
 
@@ -212,7 +212,7 @@ flowchart LR
 Linux 测试全部走直写，未覆盖慢读积压。[Windows 测试](docs/preview.md#windows-iocp-容量测试)受本机提交额度限制，尚未完成百万连接验证。
 
 - **大量长连接**可按[本地 TCP C1M 步骤](example/capacity/README.md)复现固定活跃集和轮换活跃集。GitHub CI 只验证根模块的正确性。
-- **高频 RPC** 的评估见 [LittleRPC 互通测试和小包基准](integration/littlerpc/README.md)。适配器在独立 Go 模块中，可分别切换客户端和服务端。启用自读前请查看 [Reader 兼容性说明](integration/littlerpc/README.md#onread-验证)。
+- **单连接收发**可用 [TCP 回环基准](docs/preview.md#worker-模式验证)比较本地回调和 Worker 模式下的读取、回显与写积压。
 
 ## 测试与文档
 
@@ -231,7 +231,7 @@ go test -run '^$' -bench '^(BenchmarkPoolFIFO|BenchmarkTCPHandler|BenchmarkUDPRe
 
 - 通过 `ddio.Conn` 处理通用读写。具体类型为 `*ddio.TCPConn`、`*ddio.UnixSocketConn` 和 `*ddio.UDPConn`。Unix 流的类型断言需要相应调整。
 - 自定义连接适配器和测试替身需实现 `CopyFrom`、`CopyTo` 和 `SendMsg`。自定义均衡器只需实现 `Target(reactors, fd int) int`，默认轮询时将 `Balance` 留空。
-- 旧版 `ddio/container` 和 `MemoryPool` 已移除。引擎管理写队列内存，业务缓冲由应用自行管理。其余接口见[迁移对照表](docs/refactor.md#7-旧接口迁移与-littlerpc-接入)。
+- 旧版 `ddio/container` 和 `MemoryPool` 已移除。引擎管理写队列内存，业务缓冲由应用自行管理。其余接口见[迁移对照表](docs/refactor.md#7-旧接口迁移)。
 
 </details>
 
