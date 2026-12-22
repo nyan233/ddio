@@ -1,0 +1,31 @@
+//go:build !linux && !darwin && !freebsd && !dragonfly
+
+package ddio
+
+import "os"
+
+func (c *TCPConn) sendFileLocked(file *os.File, offset int64, count int) (int, error) {
+	sent := 0
+	for sent < count {
+		size := count - sent
+		s, err := c.r.pool.acquire(size)
+		if err != nil {
+			c.failLocked(err)
+			return sent, err
+		}
+		if size > len(s.buf) {
+			size = len(s.buf)
+		}
+		if _, err := file.ReadAt(s.buf[:size], offset+int64(sent)); err != nil {
+			c.r.pool.release(s)
+			return sent, err
+		}
+		s.end = size
+		n, err := c.writeSegmentLocked(s)
+		sent += n
+		if err != nil {
+			return sent, err
+		}
+	}
+	return sent, nil
+}

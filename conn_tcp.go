@@ -85,7 +85,10 @@ func (c *TCPConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	n, err := sock.Read(c.fd, p)
+	return c.readResultLocked(sock.Read(c.fd, p))
+}
+
+func (c *TCPConn) readResultLocked(n int, err error) (int, error) {
 	if n < 0 {
 		n = 0
 	}

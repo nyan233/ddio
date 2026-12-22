@@ -111,7 +111,7 @@ func (c *TCPConn) flush() {
 	}
 }
 
-// A positive budget is only used by asynchronous flushes. Both old and new
+// Flushes and transfer segments use a positive budget. Both old and new
 // bytes share the same four attempts. Never skip an unsent prefix.
 func (c *TCPConn) sendLocked(b *buffers, budget int) (int, error) {
 	sent := 0
@@ -122,7 +122,16 @@ func (c *TCPConn) sendLocked(b *buffers, budget int) (int, error) {
 		}
 		var n int
 		var err error
-		if c.head == nil && len(b.rest) == 0 && c.r.send == nil {
+		if s := c.head; s != nil && s.source != nil {
+			size := s.end - s.start
+			if budget > 0 && size > budget {
+				size = budget
+			}
+			n, err = s.source.send(c.fd, s.start, size)
+			if err == nil && n == 0 {
+				return sent, io.ErrUnexpectedEOF
+			}
+		} else if c.head == nil && len(b.rest) == 0 && c.r.send == nil {
 			n, err = sock.Write(c.fd, b.part)
 		} else {
 			n, err = c.vectorWrite(*b, budget)
@@ -163,7 +172,7 @@ func (c *TCPConn) vectorWrite(data buffers, budget int) (int, error) {
 	var v [maxVectors][]byte
 	count := 0
 	s := c.head
-	for ; s != nil && count < len(v); s = s.next {
+	for ; s != nil && s.source == nil && count < len(v); s = s.next {
 		b := s.buf[s.start:s.end]
 		if budget > 0 && len(b) > budget {
 			b = b[:budget]
@@ -177,6 +186,7 @@ func (c *TCPConn) vectorWrite(data buffers, budget int) (int, error) {
 			}
 		}
 	}
+	// A file or pipe splits the vector. Never gather later bytes across it.
 	message := s == nil && len(data.rest) != 0
 	for s == nil && len(data.part) != 0 && count < len(v) {
 		v[count] = data.part
@@ -202,7 +212,7 @@ func (c *TCPConn) vectorWrite(data buffers, budget int) (int, error) {
 func (c *TCPConn) appendLocked(data buffers, size int) error {
 	var first, last *segment
 	need := size
-	if c.tail != nil {
+	if c.tail != nil && c.tail.source == nil {
 		need -= len(c.tail.buf) - c.tail.end
 	}
 	for need > 0 {
@@ -222,6 +232,9 @@ func (c *TCPConn) appendLocked(data buffers, size int) error {
 	start := c.tail
 	if start != nil {
 		start.next = first
+		if start.source != nil {
+			start = first
+		}
 	} else {
 		c.head = first
 		start = first
@@ -254,7 +267,7 @@ func (c *TCPConn) consume(n int) {
 			n -= left
 		}
 		c.head = s.next
-		c.r.pool.release(s)
+		c.releaseSegment(s)
 	}
 	if c.head == nil {
 		c.tail = nil
@@ -263,10 +276,18 @@ func (c *TCPConn) consume(n int) {
 func (c *TCPConn) release(s *segment) {
 	for s != nil {
 		next := s.next
-		c.r.pool.release(s)
+		c.releaseSegment(s)
 		s = next
 	}
 }
+func (c *TCPConn) releaseSegment(s *segment) {
+	if s.source != nil {
+		s.source.close()
+	} else {
+		c.r.pool.release(s)
+	}
+}
+
 func (c *TCPConn) discard() {
 	c.r.pool.global.stats.queued.Add(-int64(c.pending))
 	c.release(c.head)

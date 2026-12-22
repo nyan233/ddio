@@ -16,6 +16,7 @@ const (
 type segment struct {
 	next       *segment
 	owner      *span
+	source     transferSource // non-nil for a kernel transfer instead of a pool run
 	buf        []byte
 	start, end int
 	blocks     uint64
