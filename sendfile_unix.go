@@ -17,7 +17,7 @@ type fileRange struct {
 	buffered bool
 }
 
-func (c *TCPConn) sendFileLocked(file *os.File, offset int64, count int) (int, error) {
+func (c *streamConn) sendFileLocked(file *os.File, offset int64, count int) (int, error) {
 	raw, err := file.SyscallConn()
 	if err != nil {
 		return 0, err

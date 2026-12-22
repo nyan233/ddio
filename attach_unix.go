@@ -21,11 +21,11 @@ func (e *Engine) Attach(ctx context.Context, conn *net.TCPConn, session any) (Co
 	})
 }
 
-func detachSocket(conn *net.TCPConn) (socket, error) {
+func detachSocket(conn *net.TCPConn) (*TCPConn, error) {
 	defer conn.Close()
 	raw, err := conn.SyscallConn()
 	if err != nil {
-		return socket{}, err
+		return nil, err
 	}
 	var fd int
 	var dupErr error
@@ -33,16 +33,16 @@ func detachSocket(conn *net.TCPConn) (socket, error) {
 		fd, dupErr = unix.FcntlInt(old, unix.F_DUPFD_CLOEXEC, 0)
 	})
 	if err != nil {
-		return socket{}, err
+		return nil, err
 	}
 	if dupErr != nil {
-		return socket{}, dupErr
+		return nil, dupErr
 	}
 	if err = unix.SetNonblock(fd, true); err != nil {
 		unix.Close(fd)
-		return socket{}, err
+		return nil, err
 	}
-	s := socket{fd: fd}
-	s.setIPAddrs(conn.LocalAddr().(*net.TCPAddr).AddrPort(), conn.RemoteAddr().(*net.TCPAddr).AddrPort())
+	s := newTCPConn(fd)
+	s.setAddrs(conn.LocalAddr().(*net.TCPAddr).AddrPort(), conn.RemoteAddr().(*net.TCPAddr).AddrPort())
 	return s, nil
 }

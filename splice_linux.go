@@ -84,7 +84,7 @@ func (p *splicePipe) readFD(fd, size int) (int, error, bool) {
 	return int(n), nil, true
 }
 
-func (p *splicePipe) readLocked(src *TCPConn, size int) (int, error, bool) {
+func (p *splicePipe) readLocked(src *streamConn, size int) (int, error, bool) {
 	n, err, handled := p.readFD(src.fd, size)
 	if err != nil {
 		_, err = src.readResultLocked(n, err)
@@ -92,7 +92,7 @@ func (p *splicePipe) readLocked(src *TCPConn, size int) (int, error, bool) {
 	return n, err, handled
 }
 
-func (c *TCPConn) spliceLocked(src *TCPConn, size int) (int, error) {
+func (c *streamConn) spliceLocked(src *streamConn, size int) (int, error) {
 	if c.pending != 0 {
 		return c.spliceBufferedLocked(src, size)
 	}
@@ -107,7 +107,7 @@ func (c *TCPConn) spliceLocked(src *TCPConn, size int) (int, error) {
 	return n, p.enqueueLocked(c)
 }
 
-func (p *splicePipe) enqueueLocked(dst *TCPConn) error {
+func (p *splicePipe) enqueueLocked(dst *streamConn) error {
 	p.node = segment{end: p.unread, source: p}
 	_, err := dst.writeSegmentLocked(&p.node)
 	return err
@@ -133,7 +133,7 @@ func rawStream(conn net.Conn) (syscall.RawConn, error) {
 	return nil, nil
 }
 
-func (c *TCPConn) copyFromNet(src net.Conn, size int) (int64, error) {
+func (c *streamConn) copyFromNet(src net.Conn, size int) (int64, error) {
 	raw, err := rawStream(src)
 	if err != nil {
 		return 0, err
@@ -188,7 +188,7 @@ func (out *spliceOutput) release() {
 
 // start pins the ddio socket only during nonblocking socket operations.
 // No pipe or connection lock may cross a wait on a foreign socket.
-func (out *spliceOutput) start(c *TCPConn, fd int) (bool, error) {
+func (out *spliceOutput) start(c *streamConn, fd int) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closing {
@@ -259,7 +259,7 @@ func (out *spliceOutput) flush(fd int) error {
 	return nil
 }
 
-func (c *TCPConn) copyToNet(dst net.Conn) (int64, error) {
+func (c *streamConn) copyToNet(dst net.Conn) (int64, error) {
 	raw, err := rawStream(dst)
 	if err != nil {
 		return 0, err
@@ -289,7 +289,7 @@ func (c *TCPConn) copyToNet(dst net.Conn) (int64, error) {
 	return int64(out.written), err
 }
 
-func (c *TCPConn) copyToFile(file *os.File) (int64, error) {
+func (c *streamConn) copyToFile(file *os.File) (int64, error) {
 	info, err := file.Stat()
 	if err != nil {
 		return 0, err

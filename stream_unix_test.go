@@ -24,6 +24,9 @@ func TestUnixPath(t *testing.T) {
 
 func checkUnixStream(t *testing.T, name string) {
 	t.Helper()
+	t.Run("tcp-relay", func(t *testing.T) {
+		checkCopyDuplex(t, "unix://"+name)
+	})
 	for _, backend := range []Backend{Auto, Poll} {
 		t.Run("backend-"+string(backend), func(t *testing.T) {
 			accepted := make(chan Conn, 1)
@@ -58,6 +61,9 @@ func checkUnixStream(t *testing.T, name string) {
 			}
 			server := receive(t, accepted)
 			for _, c := range []Conn{client, server} {
+				if _, ok := c.(*UnixSocketConn); !ok {
+					t.Fatalf("Unix stream exposed as %T", c)
+				}
 				if c.LocalAddr().Network() != "unix" || c.RemoteAddr().Network() != "unix" {
 					t.Fatalf("unexpected addresses %v -> %v", c.LocalAddr(), c.RemoteAddr())
 				}
@@ -77,8 +83,9 @@ func checkUnixStream(t *testing.T, name string) {
 				t.Fatal(e.Stats())
 			}
 			peer := connect(t, e)
-			if c := receive(t, accepted); c.RemoteAddr().String() != peer.LocalAddr().String() {
-				t.Fatalf("mixed TCP peer %v, want %v", c.RemoteAddr(), peer.LocalAddr())
+			tcp := receive(t, accepted)
+			if _, ok := tcp.(*TCPConn); !ok || tcp.RemoteAddr().String() != peer.LocalAddr().String() {
+				t.Fatalf("mixed TCP peer %T %v, want %v", tcp, tcp.RemoteAddr(), peer.LocalAddr())
 			}
 		})
 	}

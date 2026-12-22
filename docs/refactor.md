@@ -63,7 +63,11 @@ ddio 管理 TCP 连接、事件通知和有界的待发送数据。应用控制�
 
 ## 3. 连接接口与读路径
 
-下面给出建议的接口形状，用于明确调用关系。连接 ID、读写方法和会话状态跟随同一个连接对象，底层 FD 不暴露给业务。
+对外保留 [`Conn` 接口](../interface.go)。Reactor 按唯一 ID 保存具体连接，注册时传入连接对象，后续跨线程通知只需连接 ID。注销后到达的通知找不到原连接时直接丢弃。
+
+- [`connBase`](../conn.go) 管理 fd、所属 Reactor、ID、锁、会话、截止时间、拨号和关闭状态。定时器直接引用这份公共状态。
+- [`TCPConn`](../conn_tcp.go) 保存 IP 和端口并配置 TCP 选项。[`UnixSocketConn`](../conn_unix_socket.go) 保存 Unix 地址。两者各自内嵌 [`streamConn`](../conn_stream.go)，复用流式读取、分段写队列、文件传输和连接转发。
+- [`UDPConn`](../conn_udp.go) 通过 `udpSocket` 共享同一个 fd 的公共状态。监听端每次 `OnData` 都保留该包的回复地址。关闭任一回复对象会关闭整个 socket。UDP 保留报文边界，`CopyFrom` 和 `CopyTo` 返回 `EOPNOTSUPP`。
 
 ```go
 type Handler struct {
@@ -96,7 +100,8 @@ type Conn interface {
 | 回调配置 | 收到可读通知后的动作 | 读缓冲归属 |
 | --- | --- | --- |
 | 注册 `OnRead` | 调用一次 `OnRead(conn)`，由用户的 Reader 调用 `conn.Read(p)`。同时配置两种回调时优先走此路径 | 调用者提供，ddio 不预读、不另分配读缓冲 |
-| 仅注册 `OnData` | Reactor 读取正长度字节后同步调用 `OnData(conn, data)`。一次回调可能包含半条或多条应用消息 | 每个 Reactor 按需复用一块缓冲，回调结束即失效。异步保留必须复制 |
+| 流式连接仅注册 `OnData` | Reactor 读取正长度字节后同步调用 `OnData(conn, data)`。一次回调可能包含半条或多条应用消息 | 每个 Reactor 按需复用一块缓冲，回调结束即失效。异步保留必须复制 |
+| UDP 仅注册 `OnData` | 每个完整数据报触发一次回调，包括零长度报文 | Reactor 复用单包或批量接收缓冲，异步保留必须复制 |
 | 两者都未注册 | 建议启动时返回配置错误，避免反复收到无人消费的读事件 | 无 |
 
 对同一条连接只允许一个读取者。`OnRead` 应消费可读数据，读到本轮预算即可返回。暂时无数据时返回 `0, EAGAIN` 或对应平台的等价错误，对端正常结束返回 `0, io.EOF`。当数据和 EOF 同时就绪时先交付剩余数据，读尽后再通知关闭。回调若已主动关闭连接，本轮后续事件失效。应用自行处理分帧、半包、粘包和业务调度。
@@ -290,8 +295,8 @@ Linux 上，`MADV_DONTNEED` 可用于释放冷页并保留地址映射，`MADV_F
 | 顺序 | 工作范围 | 完成条件 |
 | --- | --- | --- |
 | 1. 固化行为 | [现有测试](../engine_test.go)、[池测试](../pool_test.go)、系统调用替身 | 有确定性用例复现活跃缓冲重叠、首块无法复用、64 块归还后容量不足、短写丢尾和回调结束后无法发送。各用例有超时和字节断言 |
-| 2. 建立连接模型 | [Engine](../engine.go)、[监听派发](../dispatcher_listener.go)、[连接派发](../dispatcher_connection.go)、[Conn](../conn_tcp.go)、[定时器](../timer_heap.go) | 同一连接跨事件保持身份。Accept、Dial、读回调、截止时间更新、关闭和失败回滚均可测。实现 poll 参考路径与唤醒 |
-| 3. 实现有序写与内存池 | [TCPConn](../conn_tcp.go)、[写队列内存池](../pool.go)、[Socket 操作](../internal/socket/) | 通过第 4 节字节核算和监听转换表，完成跨线程写、分段回收、预算控制及页回收。业务线程写入无需等待下一次读事件 |
+| 2. 建立连接模型 | [Engine](../engine.go)、[监听派发](../dispatcher_listener.go)、[连接派发](../dispatcher_connection.go)、[Conn](../conn.go)、[定时器](../timer_heap.go) | 同一连接跨事件保持身份。Accept、Dial、读回调、截止时间更新、关闭和失败回滚均可测。实现 poll 参考路径与唤醒 |
+| 3. 实现有序写与内存池 | [流式连接](../conn_stream.go)、[写队列内存池](../pool.go)、[Socket 操作](../internal/socket/) | 通过第 4 节字节核算和监听转换表，完成跨线程写、分段回收、预算控制及页回收。业务线程写入无需等待下一次读事件 |
 | 4. 接入原生后端 | [epoll](../poller_epoll.go)、[kqueue](../poller_kqueue.go)、[IOCP](../poller_iocp.go)、平台 Listener | Linux LT 和 macOS kqueue 先与 poll 跑通同套就绪测试。Windows 分别覆盖 WSAPoll 和 IOCP 完成测试，未完成的平台单独标注 |
 | 5. 验证容量和集成 | 最小 TCP 压测服务、LittleRPC 插件、示例 | 独立交付 C1M 记录与 RPC 对照报告。切换 LittleRPC 默认值只依据其兼容性和性能验证 |
 

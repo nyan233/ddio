@@ -10,7 +10,7 @@ type fileTransmitter interface {
 	openRange(file *os.File, offset int64) transferSource
 }
 
-func (c *TCPConn) sendFileLocked(file *os.File, offset int64, count int) (int, error) {
+func (c *streamConn) sendFileLocked(file *os.File, offset int64, count int) (int, error) {
 	if p, ok := c.r.p.(fileTransmitter); ok {
 		if source := p.openRange(file, offset); source != nil {
 			return c.writeSegmentLocked(&segment{end: count, source: source})

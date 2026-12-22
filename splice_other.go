@@ -11,18 +11,18 @@ type splicePipe struct{}
 
 func (*splicePipe) shutdown() {}
 
-func (c *TCPConn) spliceLocked(src *TCPConn, size int) (int, error) {
+func (c *streamConn) spliceLocked(src *streamConn, size int) (int, error) {
 	return c.spliceBufferedLocked(src, size)
 }
 
-func (c *TCPConn) copyToFile(file *os.File) (int64, error) {
+func (c *streamConn) copyToFile(file *os.File) (int64, error) {
 	return c.copyToWriter(file)
 }
 
-func (c *TCPConn) copyFromNet(src net.Conn, size int) (int64, error) {
+func (c *streamConn) copyFromNet(src net.Conn, size int) (int64, error) {
 	return c.copyFromNetBuffered(src, size)
 }
 
-func (c *TCPConn) copyToNet(dst net.Conn) (int64, error) {
+func (c *streamConn) copyToNet(dst net.Conn) (int64, error) {
 	return c.copyToWriter(dst)
 }

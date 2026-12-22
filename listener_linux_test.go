@@ -165,8 +165,8 @@ func TestSingleFreeFD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer unix.Close(s.fd)
-		got = s.fd
+		got = s.base().fd
+		defer unix.Close(got)
 	} else {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()

@@ -40,7 +40,8 @@ func scriptedConn(t *testing.T, limit int) (*TCPConn, *kernel, *Engine) {
 	e := &Engine{cfg: EngineConfig{MaxWriteBufferSize: limit}, pool: newGlobalPool(1, spanSize*2)}
 	k := &kernel{}
 	r := &reactor{e: e, pool: &e.pool.locals[0], send: k.send}
-	c := &TCPConn{r: r, dirty: true}
+	c := newTCPConn(0)
+	c.r, c.dirty = r, true
 	t.Cleanup(func() {
 		c.discard()
 		if err := e.pool.close(); err != nil {

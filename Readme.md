@@ -45,6 +45,7 @@ func main() {
 ```
 
 - `NewEngine` 直接启动监听。省略 `MultiAddr` 可创建纯客户端。同一个 Engine 也可同时监听和拨号。
+- 回调和拨号返回的 `ddio.Conn` 有三种具体类型，分别为 `*ddio.TCPConn`、`*ddio.UnixSocketConn` 和 `*ddio.UDPConn`。旧代码若将 Unix 连接断言为 `*ddio.TCPConn`，请改用 `*ddio.UnixSocketConn`。通用读写可直接使用 `ddio.Conn`。
 - Unix 上，接入和拨号直接把原生非阻塞套接字交给 Reactor，无需复制描述符。仅 `Attach` 接管外部 `*net.TCPConn` 时需要复制描述符并关闭原连接对象，调用后请使用返回的 `Conn`。
 - Windows 上 `OnRead` 和 `OnData` 默认都使用 IOCP。可通过 `EngineConfig{Backend: ddio.Poll}` 显式选择 WSAPoll。自动选择时，若系统不支持 IOCP，会回退到 WSAPoll。
 - Unix 上接入和拨出的 TCP 连接默认开启保活，在系统支持时设置 15 秒空闲时间、15 秒探测间隔和 9 次探测。设置 `EngineConfig.DisableKeepAlive` 可关闭这些连接的 TCP 保活，适用于业务已有心跳或需要测量纯空闲连接的场景。`Attach` 保留原连接设置。Windows 原生套接字默认关闭保活。
@@ -150,7 +151,7 @@ func relay(dst ddio.Conn) func(ddio.Conn) {
 
 ## Unix 域套接字
 
-Unix 系统上可以把 TCP 和 Unix 地址放在同一个 `MultiAddr` 中，共用 Reactor、回调和写队列。以下示例假设应用已经创建了自己的运行目录。
+Unix 系统上可以把 TCP 和 Unix 地址放在同一个 `MultiAddr` 中，共用 Reactor 和回调。两种流式连接各自维护有序写队列，支持彼此间的 `CopyFrom` 和 `CopyTo`。以下示例假设应用已经创建了自己的运行目录。
 
 ```go
 const endpoint = "unix:///run/myapp/ddio.sock"

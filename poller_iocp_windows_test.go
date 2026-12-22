@@ -131,7 +131,7 @@ func TestIOCPDrainThenRefill(t *testing.T) {
 	c.setWatching(true)
 	c.inFlight = true
 	p := &iocp{}
-	p.completeWrite(c, len("first"), nil)
+	p.completeWrite(c.stream(), len("first"), nil)
 	if c.inFlight || c.watching || c.pending != 0 || e.Stats().WriteInterestChanges != 2 {
 		t.Fatalf("completion did not disarm write: %+v", e.Stats())
 	}

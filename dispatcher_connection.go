@@ -17,26 +17,34 @@ type reactor struct {
 	pipe    splicePipe
 	readBuf []byte
 	packets sock.PacketReader
-	conns   map[uint64]*TCPConn
+	conns   map[uint64]reactorConn
 	timers  timerHeap
 	send    func(int, [][]byte) (int, error) // optional syscall substitute for deterministic short writes
 
 	direct, buffered atomic.Uint64
 
 	mu      sync.Mutex
-	inbox   []*TCPConn
+	inbox   []connCommand
 	stopped bool
+}
+
+// Only the initial registration carries a concrete socket. Later updates
+// use the unique ID, so connBase needs no back pointer to a protocol type.
+// A command arriving after retirement cannot match a reused descriptor.
+type connCommand struct {
+	add reactorConn
+	id  uint64
 }
 
 // At most one pending command per connection. Never acquire a connection
 // lock while holding the inbox lock. Wake only on the empty->nonempty edge.
-func (r *reactor) enqueue(c *TCPConn) bool {
+func (r *reactor) enqueue(cmd connCommand) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.stopped {
 		return false
 	}
-	r.inbox = append(r.inbox, c)
+	r.inbox = append(r.inbox, cmd)
 	if len(r.inbox) == 1 {
 		if err := r.p.wake(); err != nil {
 			go r.e.stop(err)
@@ -58,15 +66,21 @@ func (r *reactor) run() {
 	defer r.pipe.shutdown()
 	armer, _ := r.p.(readArmer)
 	var events [batchSize]event
-	var work []*TCPConn
+	var work []connCommand
 	for {
 		r.mu.Lock()
 		work, r.inbox = r.inbox, work[:0]
 		stop := r.stopped
 		r.mu.Unlock()
-		for i, c := range work {
-			work[i] = nil
-			r.syncConn(c, stop)
+		for i, cmd := range work {
+			work[i] = connCommand{}
+			conn := cmd.add
+			if conn == nil {
+				conn = r.conns[cmd.id]
+			}
+			if conn != nil {
+				r.syncConn(conn, stop)
+			}
 		}
 		if stop {
 			for _, c := range r.conns {
@@ -91,12 +105,13 @@ func (r *reactor) run() {
 			continue
 		}
 		for _, ev := range events[:n] {
-			c := r.conns[ev.id]
-			if c == nil {
+			conn := r.conns[ev.id]
+			if conn == nil {
 				continue
 			}
+			c := conn.base()
 			if !c.opened {
-				r.openConn(c, false, ev.err)
+				r.openConn(conn, false, ev.err)
 				continue
 			}
 			if c.isClosing() {
@@ -107,34 +122,39 @@ func (r *reactor) run() {
 				continue
 			}
 			if ev.read {
-				r.read(c)
+				r.read(conn)
 				if armer != nil && !c.isClosing() {
-					if err := armer.armRead(c.fd, c.id, c.udp() != nil); err != nil {
+					_, packet := conn.(*UDPConn)
+					if err := armer.armRead(c.fd, c.id, packet); err != nil {
 						c.terminate(err)
 					}
 				}
 			}
 			if ev.write {
-				c.flush()
+				if s, ok := conn.(streamSocket); ok {
+					s.stream().flush()
+				}
 			}
 		}
 	}
 }
 
-func (r *reactor) addRead(c *TCPConn) error {
-	if a, ok := r.p.(readArmer); ok && c.udp() != nil {
+func (r *reactor) addRead(conn reactorConn) error {
+	c := conn.base()
+	_, packet := conn.(*UDPConn)
+	if a, ok := r.p.(readArmer); ok && packet {
 		return a.addPacket(c.fd, c.id)
 	}
 	return r.p.add(c.fd, c.id)
 }
 
-func (r *reactor) read(c *TCPConn) {
+func (r *reactor) read(c reactorConn) {
 	h := r.e.cfg.Handler
 	if h.OnRead != nil {
-		h.OnRead(c.publicConn())
+		h.OnRead(c)
 		return
 	}
-	if u := c.udp(); u != nil {
+	if u, ok := c.(*UDPConn); ok {
 		r.readPacket(u)
 		return
 	}
@@ -144,11 +164,12 @@ func (r *reactor) read(c *TCPConn) {
 	}
 }
 
-// Re-evaluate the desired state under the write lock. A late write can
-// supersede a pending disarm without losing the writable notification.
-func (r *reactor) syncConn(c *TCPConn, stop bool) {
+// Apply lifecycle changes on the owning reactor. Stream queues are
+// discarded only after the poller has retired any in-flight send.
+func (r *reactor) syncConn(conn reactorConn, stop bool) {
+	c := conn.base()
 	if !c.opened {
-		r.openConn(c, stop, nil)
+		r.openConn(conn, stop, nil)
 		return
 	}
 	c.mu.Lock()
@@ -160,13 +181,11 @@ func (r *reactor) syncConn(c *TCPConn, stop bool) {
 		c.closing = true
 		c.cause = ErrEngineClosed
 	}
-	want := c.pending > 0
-	if !c.closing && c.watching != want {
-		if err := r.p.setWrite(c, want); err != nil {
-			c.closing = true
-			c.cause = err
-		} else {
-			c.setWatching(want)
+	var stream *streamConn
+	if s, ok := conn.(streamSocket); ok {
+		stream = s.stream()
+		if !c.closing {
+			stream.syncWrite()
 		}
 	}
 	r.updateTimer(c)
@@ -177,11 +196,13 @@ func (r *reactor) syncConn(c *TCPConn, stop bool) {
 		delete(r.conns, c.id)
 		r.pool.global.stats.connections.Add(-1)
 		sock.Close(c.fd)
-		c.discard()
+		if stream != nil {
+			stream.discard()
+		}
 		c.finished = true
 		c.mu.Unlock()
 		if onClose := r.e.cfg.Handler.OnClose; onClose != nil {
-			onClose(c.publicConn(), cause)
+			onClose(conn, cause)
 		}
 		c.mu.Lock()
 		c.session = nil
@@ -189,10 +210,4 @@ func (r *reactor) syncConn(c *TCPConn, stop bool) {
 		return
 	}
 	c.mu.Unlock()
-}
-
-// Called with c.mu held on transitions between idle and pending writes.
-func (c *TCPConn) setWatching(on bool) {
-	c.watching = on
-	c.r.pool.global.stats.changes.Add(1)
 }

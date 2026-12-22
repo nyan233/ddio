@@ -33,6 +33,9 @@ func TestUDPListener(t *testing.T) {
 				},
 			})
 			server := receive(t, opened)
+			if _, ok := server.(*UDPConn); !ok {
+				t.Fatalf("UDP listener exposed as %T", server)
+			}
 			if server.RemoteAddr() != nil || server.LocalAddr().String() != e.Addrs()[0].String() {
 				t.Fatal(server.LocalAddr(), server.RemoteAddr())
 			}
@@ -51,6 +54,9 @@ func TestUDPListener(t *testing.T) {
 					t.Fatal(n, err)
 				}
 				p := receive(t, packets)
+				if _, ok := p.c.(*UDPConn); !ok {
+					t.Fatalf("UDP reply exposed as %T", p.c)
+				}
 				if !bytes.Equal(b, p.data) || p.c.ID() != server.ID() || p.c.Session() != "server" {
 					t.Fatal(len(p.data), p.c.ID(), p.c.Session())
 				}

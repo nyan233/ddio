@@ -58,7 +58,7 @@ func (p *epoll) finishConnect(fd int, id uint64) error {
 	}
 	return p.control(unix.EPOLL_CTL_MOD, fd, id, epollRead)
 }
-func (p *epoll) setWrite(c *TCPConn, on bool) error {
+func (p *epoll) setWrite(c *streamConn, on bool) error {
 	events := uint32(epollRead)
 	if on {
 		events |= unix.EPOLLOUT

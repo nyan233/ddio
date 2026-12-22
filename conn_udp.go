@@ -6,32 +6,36 @@ import (
 	"net"
 	"net/netip"
 	"syscall"
-	"time"
 
 	sock "github.com/nyan233/ddio/internal/socket"
 )
+
+// A UDP socket owns one registration. Reply views share its lifecycle and
+// keep their own immutable peer so later packets cannot redirect a reply.
+type udpSocket struct {
+	connBase
+	local     netip.AddrPort
+	connected bool
+}
 
 // UDPConn is a datagram socket. On a listener, OnData gets a view with a
 // fixed reply address. All views share the socket, ID, session and deadlines.
 // Closing any view closes the entire socket.
 type UDPConn struct {
-	c    *TCPConn // reactor registration and socket lifetime
+	*udpSocket
 	peer netip.AddrPort
 }
 
-var _ Conn = (*UDPConn)(nil)
 var _ net.PacketConn = (*UDPConn)(nil)
 
-func (u *UDPConn) ID() uint64                         { return u.c.ID() }
-func (u *UDPConn) Session() any                       { return u.c.Session() }
-func (u *UDPConn) SetSession(v any)                   { u.c.SetSession(v) }
-func (u *UDPConn) SetDeadline(t time.Time) error      { return u.c.SetDeadline(t) }
-func (u *UDPConn) SetReadDeadline(t time.Time) error  { return u.c.SetReadDeadline(t) }
-func (u *UDPConn) SetWriteDeadline(t time.Time) error { return u.c.SetWriteDeadline(t) }
-func (u *UDPConn) Close() error                       { return u.c.Close() }
+func newUDPConn(fd int, local, peer netip.AddrPort) *UDPConn {
+	s := &udpSocket{local: local, connected: peer.IsValid()}
+	s.fd = fd
+	return &UDPConn{udpSocket: s, peer: peer}
+}
 
 func (u *UDPConn) LocalAddr() net.Addr {
-	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(u.c.localIP, u.c.localPort))
+	return net.UDPAddrFromAddrPort(u.local)
 }
 
 // RemoteAddr returns the connected peer or the sender of this OnData packet.
@@ -60,7 +64,7 @@ func (u *UDPConn) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (u *UDPConn) readFrom(b []byte) (int, netip.AddrPort, error) {
-	c := u.c
+	c := u.udpSocket
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closing {
@@ -68,13 +72,13 @@ func (u *UDPConn) readFrom(b []byte) (int, netip.AddrPort, error) {
 	}
 	for {
 		n, from, err := sock.RecvPacket(c.fd, b)
-		if err == syscall.EINTR {
+		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
 		if from != nil {
 			return n, sock.AddrPort(from), err
 		}
-		if c.remoteIP.IsValid() && (err == nil || err == io.ErrShortBuffer) {
+		if c.connected && (err == nil || errors.Is(err, io.ErrShortBuffer)) {
 			return n, u.peer, err
 		}
 		return n, netip.AddrPort{}, err
@@ -89,7 +93,7 @@ func (u *UDPConn) Write(b []byte) (int, error) {
 
 // WriteTo sends one datagram to addr from an unconnected socket.
 func (u *UDPConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	if u.c.remoteIP.IsValid() {
+	if u.connected {
 		return 0, net.ErrWriteToConnected
 	}
 	a, ok := addr.(*net.UDPAddr)
@@ -109,19 +113,19 @@ func (u *UDPConn) SendMsg(parts ...[]byte) (int, error) {
 }
 
 func (u *UDPConn) send(parts [][]byte, peer netip.AddrPort) (int, error) {
-	c := u.c
+	c := u.udpSocket
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closing {
 		return 0, ErrConnClosed
 	}
 	var addr sock.Addr
-	if !c.remoteIP.IsValid() {
+	if !c.connected {
 		if !peer.IsValid() {
 			return 0, syscall.EDESTADDRREQ
 		}
 		var err error
-		addr, err = sock.PacketTarget(peer, c.localIP.Is6())
+		addr, err = sock.PacketTarget(peer, c.local.Addr().Is6())
 		if err != nil {
 			return 0, err
 		}
@@ -144,7 +148,7 @@ func (u *UDPConn) send(parts [][]byte, peer netip.AddrPort) (int, error) {
 	}
 	for {
 		n, err := sock.SendPacket(c.fd, parts, addr)
-		if err == syscall.EINTR {
+		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
 		if err != nil {
@@ -171,9 +175,9 @@ func (r *reactor) readPacket(u *UDPConn) {
 	}
 	// Only this reactor can unregister or close the descriptor. No lock is
 	// held across the callbacks, which can write or close the socket.
-	packets, err := r.packets.Read(u.c.fd, r.readBuf[:packetSize])
+	packets, err := r.packets.Read(u.fd, r.readBuf[:packetSize])
 	for errors.Is(err, syscall.EINTR) {
-		packets, err = r.packets.Read(u.c.fd, r.readBuf[:packetSize])
+		packets, err = r.packets.Read(u.fd, r.readBuf[:packetSize])
 	}
 	if err != nil {
 		if !sock.WouldBlock(err) {
@@ -182,7 +186,7 @@ func (r *reactor) readPacket(u *UDPConn) {
 		return
 	}
 	for _, p := range packets {
-		if u.c.isClosing() || r.e.ctx.Err() != nil {
+		if u.isClosing() || r.e.ctx.Err() != nil {
 			return
 		}
 		if p.Err != nil {
@@ -191,7 +195,7 @@ func (r *reactor) readPacket(u *UDPConn) {
 		}
 		view := u
 		if !u.peer.IsValid() {
-			view = &UDPConn{c: u.c, peer: p.From}
+			view = &UDPConn{udpSocket: u.udpSocket, peer: p.From}
 		}
 		r.e.cfg.Handler.OnData(view, p.Data)
 	}

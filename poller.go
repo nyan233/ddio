@@ -69,7 +69,7 @@ func (p *pollSet) finishConnect(fd int, id uint64) error {
 	p.fds[p.slots[fd]].Events = sock.PollRead
 	return nil
 }
-func (p *pollSet) setWrite(c *TCPConn, on bool) error {
+func (p *pollSet) setWrite(c *streamConn, on bool) error {
 	i, ok := p.slots[c.fd]
 	if !ok || p.ids[i] != c.id {
 		return ErrConnClosed

@@ -42,7 +42,8 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		}
 		for _, r := range e.loops {
 			// A later bind can fail after earlier UDP sockets were registered.
-			for _, c := range r.conns {
+			for _, conn := range r.conns {
+				c := conn.base()
 				r.p.remove(c.fd)
 				sock.Close(c.fd)
 			}
@@ -68,7 +69,7 @@ func (e *Engine) init() error {
 		if err != nil {
 			return err
 		}
-		r := &reactor{e: e, p: p, pool: &e.pool.locals[i], conns: make(map[uint64]*TCPConn)}
+		r := &reactor{e: e, p: p, pool: &e.pool.locals[i], conns: make(map[uint64]reactorConn)}
 		if e.cfg.Handler.OnRead == nil {
 			r.readBuf = make([]byte, e.cfg.ReadBufferSize)
 		}

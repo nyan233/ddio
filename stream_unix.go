@@ -98,5 +98,5 @@ func (e *Engine) submitUnixDial(name string, session any, d *dialAttempt) error 
 		return dialError(unixAddr(name), err)
 	}
 	d.peer = &unix.SockaddrUnix{Name: name}
-	return e.register(socket{fd: fd}, session, d)
+	return e.register(newUnixSocketConn(fd), session, d)
 }

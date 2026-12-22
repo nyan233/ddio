@@ -227,8 +227,8 @@ func TestSplicePipeBacklog(t *testing.T) {
 	dst.fd = out[0]
 	p := &dst.r.pipe
 	t.Cleanup(p.shutdown)
-	src := &TCPConn{r: dst.r, dirty: true}
-	src.fd = in[0]
+	src := newTCPConn(in[0])
+	src.r, src.dirty = dst.r, true
 	filled := fillSocket(t, dst.fd)
 	if _, err := unix.Write(in[1], []byte("firstsecond")); err != nil {
 		t.Fatal(err)
@@ -277,8 +277,8 @@ func TestSpliceDestinationLimit(t *testing.T) {
 	in, out := splicePair(t), splicePair(t)
 	dst, _, e := scriptedConn(t, 4)
 	dst.fd = out[0]
-	src := &TCPConn{r: dst.r, dirty: true}
-	src.fd = in[0]
+	src := newTCPConn(in[0])
+	src.r, src.dirty = dst.r, true
 	t.Cleanup(dst.r.pipe.shutdown)
 	fillSocket(t, dst.fd)
 	if _, err := unix.Write(in[1], []byte("lost!")); err != nil {

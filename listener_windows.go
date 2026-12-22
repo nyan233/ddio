@@ -72,19 +72,19 @@ func (cfg *EngineConfig) listenTCP(addr string) (*listener, error) {
 	return &listener{fd: fd, addr: sock.AddrPort(sa), cfg: cfg}, nil
 }
 
-func (l *listener) accept() (socket, error) {
+func (l *listener) accept() (streamSocket, error) {
 	fds := []sock.PollFD{sock.NewPollFD(l.fd, sock.PollRead)}
 	for {
 		l.mu.Lock()
 		if l.closed {
 			l.mu.Unlock()
-			return socket{}, net.ErrClosed
+			return nil, net.ErrClosed
 		}
 		n, err := sock.Poll(fds, 50)
 		if err != nil || n == 0 {
 			l.mu.Unlock()
 			if err != nil {
-				return socket{}, err
+				return nil, err
 			}
 			continue
 		}
@@ -94,7 +94,7 @@ func (l *listener) accept() (socket, error) {
 			if errors.Is(err, windows.WSAEWOULDBLOCK) || errors.Is(err, windows.WSAECONNRESET) {
 				continue
 			}
-			return socket{}, &net.OpError{Op: "accept", Net: "tcp", Addr: l.Addr(), Err: err}
+			return nil, &net.OpError{Op: "accept", Net: "tcp", Addr: l.Addr(), Err: err}
 		}
 		return l.cfg.connected(fd, peer)
 	}

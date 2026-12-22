@@ -8,8 +8,9 @@
 | --- | --- |
 | [Engine](../engine.go) 和 [Reactor](../dispatcher_connection.go) | Reactor 数量默认取创建 Engine 时的 `runtime.GOMAXPROCS(0)`，可通过 `EngineConfig.Reactors` 显式指定。多个地址共享这一组循环，每个地址一个接入循环。兼容旧地址里的 `level` 语法，权重不再影响循环数量 |
 | [客户端拨号](../dial.go) 和 [连接注册](../dispatcher_open.go) | `Dial` 和 `DialAsync` 共享 Reactor 建连流程。IOCP 使用 `ConnectEx`，其他后端通过可写事件和 `SO_ERROR` 判断结果。成功后先执行 `OnOpen` 和拨号完成回调，再派发读事件 |
-| [TCPConn](../conn_tcp.go) 和 [定时器](../timer_heap.go) | 连接具有稳定 ID，地址按值保存。每个设置了截止时间的连接最多占用一个堆节点，任一截止时间到期即关闭。零时间取消 |
-| [写入](../write.go) | 最多 4 次预写，旧数据优先，最多 16 个向量。异步发送每轮最多 256 KiB。单连接默认积压上限 16 MiB，达到即关闭。读回调可以在任意一次短读后返回 |
+| [公共连接状态](../conn.go) 和 [定时器](../timer_heap.go) | 三种连接通过同一套逻辑管理各自的 ID、会话、截止时间和关闭流程。每个设置了截止时间的 socket 最多占用一个堆节点，任一截止时间到期即关闭。零时间取消 |
+| [流式写入](../write.go) | TCP 和 Unix 流最多 4 次预写，旧数据优先，最多 16 个向量。异步发送每轮最多 256 KiB。单连接默认积压上限 16 MiB，达到即关闭。读回调可以在任意一次短读后返回 |
+| [UDP](../conn_udp.go) | 一次写入发送一条数据报。每个监听 socket 只注册一次，`OnData` 拿到带有当前发送方地址的回复对象。发送缓冲满时返回 `EAGAIN` |
 | [内存池](../pool.go) | 默认全局上限 256 MiB，按整组向下取整。4 KiB 块，每组 64 块。每个 Reactor 最多留一组完全空闲的热备。全局池到达上限时可借走其他 Reactor 的空闲组 |
 | [配置](../config.go) 和 [统计](../stats.go) | `OnData` 每个 Reactor 共享 16 KiB。默认每 30 秒回收完全空闲的组，负间隔停用定时回收。回收计数是成功提交的字节累计值，实际驻留量由操作系统统计 |
 

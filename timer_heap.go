@@ -9,7 +9,7 @@ import (
 // Requested times are protected by the connection lock. Only the reactor
 // touches due and index. Updating a deadline never creates a stale heap entry.
 type deadlines struct {
-	c                *TCPConn
+	c                *connBase
 	read, write, due time.Time
 	index            int
 }
@@ -28,10 +28,10 @@ func (h *timerHeap) Pop() any {
 	return d
 }
 
-func (c *TCPConn) SetDeadline(t time.Time) error      { return c.setDeadline(t, true, true) }
-func (c *TCPConn) SetReadDeadline(t time.Time) error  { return c.setDeadline(t, true, false) }
-func (c *TCPConn) SetWriteDeadline(t time.Time) error { return c.setDeadline(t, false, true) }
-func (c *TCPConn) setDeadline(t time.Time, read, write bool) error {
+func (c *connBase) SetDeadline(t time.Time) error      { return c.setDeadline(t, true, true) }
+func (c *connBase) SetReadDeadline(t time.Time) error  { return c.setDeadline(t, true, false) }
+func (c *connBase) SetWriteDeadline(t time.Time) error { return c.setDeadline(t, false, true) }
+func (c *connBase) setDeadline(t time.Time, read, write bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closing {
@@ -53,7 +53,7 @@ func (c *TCPConn) setDeadline(t time.Time, read, write bool) error {
 	return nil
 }
 
-func (r *reactor) updateTimer(c *TCPConn) {
+func (r *reactor) updateTimer(c *connBase) {
 	d := c.deadlines
 	if d == nil {
 		return

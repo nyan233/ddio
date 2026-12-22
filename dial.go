@@ -115,7 +115,7 @@ func (e *Engine) submitDial(target netip.AddrPort, session any, d *dialAttempt) 
 		return dialError(net.TCPAddrFromAddrPort(target), err)
 	}
 	d.peer = peer
-	return e.register(socket{fd: fd}, session, d)
+	return e.register(newTCPConn(fd), session, d)
 }
 
 func dialError(target net.Addr, err error) error {

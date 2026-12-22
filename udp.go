@@ -7,12 +7,6 @@ import (
 	sock "github.com/nyan233/ddio/internal/socket"
 )
 
-func udpSocket(fd int, local, remote netip.AddrPort) socket {
-	s := socket{fd: fd, extra: &socketExtra{udp: &UDPConn{peer: remote}}}
-	s.setIPAddrs(local, remote)
-	return s
-}
-
 // A UDP listener is one reactor registration. Bind and register before any
 // goroutines start so NewEngine can report failures and roll back all binds.
 func (e *Engine) listenUDP(network, address string) error {
@@ -24,8 +18,8 @@ func (e *Engine) listenUDP(network, address string) error {
 	if err != nil {
 		return &net.OpError{Op: "listen", Net: network, Addr: a, Err: err}
 	}
-	c, err := e.newConn(udpSocket(fd, local, netip.AddrPort{}), nil, nil)
-	if err != nil {
+	c := newUDPConn(fd, local, netip.AddrPort{})
+	if err := e.assign(c.base(), nil, nil); err != nil {
 		return err
 	}
 	r := c.r
@@ -34,8 +28,8 @@ func (e *Engine) listenUDP(network, address string) error {
 		return &net.OpError{Op: "listen", Net: network, Addr: a, Err: err}
 	}
 	r.conns[c.id] = c
-	r.inbox = append(r.inbox, c)
-	e.addrs = append(e.addrs, c.udp().LocalAddr)
+	r.inbox = append(r.inbox, connCommand{id: c.id})
+	e.addrs = append(e.addrs, c.LocalAddr)
 	return nil
 }
 
@@ -48,5 +42,5 @@ func (e *Engine) submitUDPDial(network string, target netip.AddrPort, session an
 	if err != nil {
 		return dialError(net.UDPAddrFromAddrPort(target), err)
 	}
-	return e.register(udpSocket(fd, local, remote), session, d)
+	return e.register(newUDPConn(fd, local, remote), session, d)
 }

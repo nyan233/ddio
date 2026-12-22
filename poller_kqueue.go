@@ -68,7 +68,7 @@ func (p *kqueue) finishConnect(fd int, id uint64) error {
 	}
 	return p.add(fd, id)
 }
-func (p *kqueue) setWrite(c *TCPConn, on bool) error {
+func (p *kqueue) setWrite(c *streamConn, on bool) error {
 	if on {
 		return p.change(c.fd, unix.EVFILT_WRITE, unix.EV_ADD)
 	}

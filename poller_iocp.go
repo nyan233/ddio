@@ -25,7 +25,7 @@ type operation struct {
 	flags   uint32
 	connect bool
 	packet  bool
-	writer  *TCPConn
+	writer  *streamConn
 	retired *segment
 }
 
@@ -143,7 +143,7 @@ func (p *iocp) wait(dst []event, d time.Duration) (int, error) {
 
 // A send completion belongs to its original writer even if the handle is
 // reused. Retired sends have already been handled by wait.
-func (p *iocp) completeWrite(c *TCPConn, n int, err error) {
+func (p *iocp) completeWrite(c *streamConn, n int, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.inFlight = false
@@ -192,7 +192,7 @@ func (p *iocp) armRead(fd int, id uint64, packet bool) error {
 	p.pending[&op.ov] = op
 	return nil
 }
-func (p *iocp) setWrite(c *TCPConn, on bool) error {
+func (p *iocp) setWrite(c *streamConn, on bool) error {
 	if !on {
 		return nil
 	}

@@ -16,11 +16,11 @@ type Handler struct {
 	OnClose func(Conn, error)
 }
 
-// Conn has net.Conn's method set, but Read is nonblocking and should be
-// called by OnRead only. Write accepts bytes for transmission. Close drops
-// unsent data. An expired deadline terminates the connection.
-// UDPConn also implements net.PacketConn. Its CopyFrom and CopyTo methods
-// return syscall.EOPNOTSUPP because these operations require streams.
+// Conn is implemented by *TCPConn, *UnixSocketConn and *UDPConn.
+// Read is nonblocking and should be called by OnRead only. Write accepts
+// bytes for transmission. Close drops unsent data. An expired deadline
+// terminates the connection. UDPConn also implements net.PacketConn.
+// Its CopyFrom and CopyTo return syscall.EOPNOTSUPP.
 type Conn interface {
 	net.Conn
 	// SendMsg writes the concatenation of parts in one FIFO operation
@@ -28,9 +28,11 @@ type Conn interface {
 	// As with Write, the caller can reuse all parts on return.
 	SendMsg(parts ...[]byte) (int, error)
 	// CopyFrom sends src to this connection. Files advance from their
-	// current offset. Use io.LimitReader to bound the transfer. A net.Conn
-	// source is read once (up to 64 KiB). An external connection can wait
-	// for its read deadline. For ddio sources, call from the source's OnRead.
+	// current offset. File contents must remain stable until read by the
+	// peer. The caller can close the file on return. Use io.LimitReader to
+	// bound the transfer. A net.Conn source is read once (up to 64 KiB).
+	// An external connection can wait for its read deadline. For ddio
+	// sources, call from the source's OnRead.
 	CopyFrom(src io.Reader) (int64, error)
 	// CopyTo forwards one nonblocking read from this connection to dst.
 	// Call it from OnRead. An empty socket returns EAGAIN, a drained

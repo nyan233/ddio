@@ -17,7 +17,7 @@ const (
 
 // Write accepts p in FIFO order. Only bytes from p count toward the result.
 // The caller may reuse p immediately, even when the socket is backlogged.
-func (c *TCPConn) Write(p []byte) (int, error) {
+func (c *streamConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.writeLocked(buffers{part: p}, len(p))
@@ -43,7 +43,7 @@ func (b *buffers) advance(n int) {
 
 // SendMsg gathers nonempty parts directly into a vectored socket write.
 // Only the unsent suffix is copied into the connection's queue.
-func (c *TCPConn) SendMsg(parts ...[]byte) (int, error) {
+func (c *streamConn) SendMsg(parts ...[]byte) (int, error) {
 	total := 0
 	for _, p := range parts {
 		if len(p) > math.MaxInt-total {
@@ -58,7 +58,7 @@ func (c *TCPConn) SendMsg(parts ...[]byte) (int, error) {
 	return c.writeLocked(b, total)
 }
 
-func (c *TCPConn) writeLocked(b buffers, total int) (int, error) {
+func (c *streamConn) writeLocked(b buffers, total int) (int, error) {
 	if c.closing {
 		return 0, ErrConnClosed
 	}
@@ -80,7 +80,7 @@ func (c *TCPConn) writeLocked(b buffers, total int) (int, error) {
 	return c.finishWrite(hadData, total, sent, err)
 }
 
-func (c *TCPConn) finishWrite(hadData bool, total, sent int, err error) (int, error) {
+func (c *streamConn) finishWrite(hadData bool, total, sent int, err error) (int, error) {
 	if err != nil {
 		c.failLocked(err)
 		return sent, err
@@ -96,7 +96,7 @@ func (c *TCPConn) finishWrite(hadData bool, total, sent int, err error) (int, er
 	return total, nil
 }
 
-func (c *TCPConn) flush() {
+func (c *streamConn) flush() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closing || c.pending == 0 {
@@ -113,7 +113,7 @@ func (c *TCPConn) flush() {
 
 // Flushes and transfer segments use a positive budget. Both old and new
 // bytes share the same four attempts. Never skip an unsent prefix.
-func (c *TCPConn) sendLocked(b *buffers, budget int) (int, error) {
+func (c *streamConn) sendLocked(b *buffers, budget int) (int, error) {
 	sent := 0
 	limited := budget > 0
 	for i := 0; i < writeAttempts && (c.pending > 0 || len(b.part) != 0); i++ {
@@ -168,7 +168,7 @@ func (c *TCPConn) sendLocked(b *buffers, budget int) (int, error) {
 	return sent, nil
 }
 
-func (c *TCPConn) vectorWrite(data buffers, budget int) (int, error) {
+func (c *streamConn) vectorWrite(data buffers, budget int) (int, error) {
 	var v [maxVectors][]byte
 	count := 0
 	s := c.head
@@ -209,7 +209,7 @@ func (c *TCPConn) vectorWrite(data buffers, budget int) (int, error) {
 
 // Reserve the suffix before modifying the live queue. On failure the old
 // queue remains intact and the caller closes the connection.
-func (c *TCPConn) appendLocked(data buffers, size int) error {
+func (c *streamConn) appendLocked(data buffers, size int) error {
 	var first, last *segment
 	need := size
 	if c.tail != nil && c.tail.source == nil {
@@ -255,7 +255,7 @@ func (c *TCPConn) appendLocked(data buffers, size int) error {
 	return nil
 }
 
-func (c *TCPConn) consume(n int) {
+func (c *streamConn) consume(n int) {
 	c.pending -= n
 	c.r.pool.global.stats.queued.Add(-int64(n))
 	for n > 0 {
@@ -273,14 +273,14 @@ func (c *TCPConn) consume(n int) {
 		c.tail = nil
 	}
 }
-func (c *TCPConn) release(s *segment) {
+func (c *streamConn) release(s *segment) {
 	for s != nil {
 		next := s.next
 		c.releaseSegment(s)
 		s = next
 	}
 }
-func (c *TCPConn) releaseSegment(s *segment) {
+func (c *streamConn) releaseSegment(s *segment) {
 	if s.source != nil {
 		s.source.close()
 	} else {
@@ -288,7 +288,7 @@ func (c *TCPConn) releaseSegment(s *segment) {
 	}
 }
 
-func (c *TCPConn) discard() {
+func (c *streamConn) discard() {
 	c.r.pool.global.stats.queued.Add(-int64(c.pending))
 	c.release(c.head)
 	c.head, c.tail, c.pending = nil, nil, 0

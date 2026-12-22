@@ -102,7 +102,7 @@ func (cfg *EngineConfig) newListener(fd int, addr netip.AddrPort, binding *unixB
 	return &listener{file: file, raw: raw, addr: addr, unix: binding, cfg: cfg}, nil
 }
 
-func (l *listener) accept() (socket, error) {
+func (l *listener) accept() (streamSocket, error) {
 	var fd int
 	var peer unix.Sockaddr
 	var err error
@@ -114,11 +114,11 @@ func (l *listener) accept() (socket, error) {
 			}
 		}
 	}); waitErr != nil {
-		return socket{}, waitErr
+		return nil, waitErr
 	}
 	if err != nil {
 		addr := l.Addr()
-		return socket{}, &net.OpError{Op: "accept", Net: addr.Network(), Addr: addr, Err: err}
+		return nil, &net.OpError{Op: "accept", Net: addr.Network(), Addr: addr, Err: err}
 	}
 	return l.cfg.connected(fd, peer)
 }

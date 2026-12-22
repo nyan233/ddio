@@ -9,11 +9,56 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 type callbackWriter func([]byte) (int, error)
 
 func (w callbackWriter) Write(p []byte) (int, error) { return w(p) }
+
+type streamSource struct {
+	*strings.Reader
+	dst io.Writer
+}
+
+func (s *streamSource) WriteTo(dst io.Writer) (int64, error) {
+	s.dst = dst
+	return s.Reader.WriteTo(dst)
+}
+
+func TestCopyFromWriterTo(t *testing.T) {
+	_, dst, peer := transferPair(t, Auto)
+	src := &streamSource{Reader: strings.NewReader("data")}
+	if n, err := dst.CopyFrom(src); n != 4 || err != nil {
+		t.Fatal(n, err)
+	}
+	if src.dst != dst {
+		t.Fatalf("WriterTo received %T, want the original %T", src.dst, dst)
+	}
+	var got [4]byte
+	if _, err := io.ReadFull(peer, got[:]); err != nil || string(got[:]) != "data" {
+		t.Fatal(string(got[:]), err)
+	}
+}
+
+func TestStreamCopyRejectsDatagrams(t *testing.T) {
+	_, stream, _ := transferPair(t, Auto)
+	opened := make(chan Conn, 1)
+	testEngine(t, EngineConfig{
+		MultiAddr: []string{"udp4://127.0.0.1:0"},
+		Handler: Handler{
+			OnOpen: func(c Conn) { opened <- c },
+			OnRead: func(Conn) {},
+		},
+	})
+	packet := receive(t, opened)
+	if _, err := stream.CopyFrom(io.LimitReader(packet, 1)); !errors.Is(err, syscall.EOPNOTSUPP) {
+		t.Fatal(err)
+	}
+	if _, err := stream.CopyTo(packet); !errors.Is(err, syscall.EOPNOTSUPP) {
+		t.Fatal(err)
+	}
+}
 
 func TestCopyFromReader(t *testing.T) {
 	c, k, _ := scriptedConn(t, 1024)
@@ -229,14 +274,24 @@ func TestCopyBetweenConnections(t *testing.T) {
 }
 
 func TestCopyToDuplex(t *testing.T) {
+	checkCopyDuplex(t, "127.0.0.1:0")
+}
+
+func checkCopyDuplex(t *testing.T, secondAddr string) {
+	t.Helper()
 	opened := make(chan Conn, 2)
 	e := testEngine(t, EngineConfig{
-		Reactors: 2, MultiAddr: []string{"127.0.0.1:0"},
+		Reactors: 2, MultiAddr: []string{"127.0.0.1:0", secondAddr},
 		Handler: Handler{
 			OnOpen: func(c Conn) { opened <- c },
 			OnRead: func(src Conn) {
 				dst, _ := src.Session().(Conn)
-				_, err := src.CopyTo(dst)
+				var err error
+				if _, unix := src.(*UnixSocketConn); unix && dst != nil {
+					_, err = dst.CopyFrom(src)
+				} else {
+					_, err = src.CopyTo(dst)
+				}
 				if err != nil && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
 					src.Close()
 				}
@@ -245,8 +300,19 @@ func TestCopyToDuplex(t *testing.T) {
 	})
 	a := connect(t, e)
 	left := receive(t, opened)
-	b := connect(t, e)
+	addr := e.Addrs()[1]
+	b, err := net.DialTimeout(addr.Network(), addr.String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	right := receive(t, opened)
+	if _, err := right.CopyTo(right); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("self-copy of %T: %v", right, err)
+	}
 	left.SetSession(right)
 	right.SetSession(left)
 	first := bytes.Repeat([]byte("abc"), 8192)

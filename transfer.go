@@ -21,7 +21,7 @@ type transferSource interface {
 
 // writeSegmentLocked takes ownership of an already populated segment. Old
 // segments may consume the entire prewrite budget, including on a new call.
-func (c *TCPConn) writeSegmentLocked(s *segment) (int, error) {
+func (c *streamConn) writeSegmentLocked(s *segment) (int, error) {
 	size := s.end
 	prev := c.tail
 	if size > math.MaxInt-c.pending {
@@ -71,9 +71,10 @@ func (c *TCPConn) writeSegmentLocked(s *segment) (int, error) {
 
 const relaySize = 64 << 10
 
-// CopyFrom streams a reader into the connection. Keep file contents stable
-// until consumed by the peer. The caller can close the file after return.
-func (c *TCPConn) CopyFrom(src io.Reader) (int64, error) {
+// Keep the public connection for io.Copy. A source implementing WriterTo
+// can inspect its destination and must see the same object as the caller.
+func copyFrom(dst streamSocket, src io.Reader) (int64, error) {
+	c := dst.stream()
 	if c.isClosing() {
 		return 0, ErrConnClosed
 	}
@@ -94,11 +95,15 @@ func (c *TCPConn) CopyFrom(src io.Reader) (int64, error) {
 	switch r := reader.(type) {
 	case nil:
 		return 0, syscall.EINVAL
-	case *TCPConn:
-		n, err = c.copyConn(r, limit)
-	case *UDPConn:
-		return 0, syscall.EOPNOTSUPP
 	case net.Conn:
+		stream, checkErr := streamForCopy(r)
+		if checkErr != nil {
+			return 0, checkErr
+		}
+		if stream != nil {
+			n, err = c.copyConn(stream, limit)
+			break
+		}
 		if limit > relaySize {
 			limit = relaySize
 		}
@@ -113,12 +118,12 @@ func (c *TCPConn) CopyFrom(src io.Reader) (int64, error) {
 		}
 		// Pipes and virtual files can yield data despite reporting size 0.
 		if !info.Mode().IsRegular() || info.Size() == 0 {
-			return io.Copy(c, src)
+			return io.Copy(dst, src)
 		}
 		n, err = c.copyFile(r, info.Size(), limit)
 	default:
 		// Never hold the connection lock across arbitrary Reader/WriterTo code.
-		return io.Copy(c, src)
+		return io.Copy(dst, src)
 	}
 	if limited {
 		lr.N -= n
@@ -126,7 +131,7 @@ func (c *TCPConn) CopyFrom(src io.Reader) (int64, error) {
 	return n, err
 }
 
-func (c *TCPConn) copyFile(file *os.File, size, limit int64) (int64, error) {
+func (c *streamConn) copyFile(file *os.File, size, limit int64) (int64, error) {
 	offset, err := file.Seek(0, io.SeekCurrent)
 	if err != nil || offset >= size {
 		return 0, err
@@ -155,18 +160,18 @@ func (c *TCPConn) copyFile(file *os.File, size, limit int64) (int64, error) {
 
 // CopyTo consumes one bounded read so a busy source cannot monopolize its
 // reactor. Both directions of a ddio relay share the same queue and locks.
-func (c *TCPConn) CopyTo(dst io.Writer) (int64, error) {
+func (c *streamConn) CopyTo(dst io.Writer) (int64, error) {
 	switch w := dst.(type) {
 	case nil:
 		return 0, syscall.EINVAL
-	case *TCPConn:
-		if w == nil {
-			return 0, syscall.EINVAL
-		}
-		return w.copyConn(c, relaySize)
-	case *UDPConn:
-		return 0, syscall.EOPNOTSUPP
 	case net.Conn:
+		stream, err := streamForCopy(w)
+		if err != nil {
+			return 0, err
+		}
+		if stream != nil {
+			return stream.copyConn(c, relaySize)
+		}
 		return c.copyToNet(w)
 	case *os.File:
 		if w == nil {
@@ -183,7 +188,7 @@ var relayBuffers = sync.Pool{New: func() any { return new([relaySize]byte) }}
 
 // A foreign connection owns its deadlines and may wait for input. Never
 // retain a ddio lock or an engine mapping across that wait.
-func (c *TCPConn) copyFromNetBuffered(src net.Conn, size int) (int64, error) {
+func (c *streamConn) copyFromNetBuffered(src net.Conn, size int) (int64, error) {
 	buf := relayBuffers.Get().(*[relaySize]byte)
 	defer relayBuffers.Put(buf)
 	n, readErr := src.Read(buf[:size:size])
@@ -198,7 +203,7 @@ func (c *TCPConn) copyFromNetBuffered(src net.Conn, size int) (int64, error) {
 	return int64(n), readErr
 }
 
-func (c *TCPConn) copyToWriter(dst io.Writer) (int64, error) {
+func (c *streamConn) copyToWriter(dst io.Writer) (int64, error) {
 	buf := relayBuffers.Get().(*[relaySize]byte)
 	defer relayBuffers.Put(buf)
 	n, readErr := c.Read(buf[:])
@@ -219,7 +224,27 @@ func (c *TCPConn) copyToWriter(dst io.Writer) (int64, error) {
 	return int64(written), err
 }
 
-func (c *TCPConn) copyConn(s *TCPConn, count int64) (int64, error) {
+// A nil stream without an error selects the external net.Conn path. Match
+// exact types so wrappers can still override Read and Write.
+func streamForCopy(v net.Conn) (*streamConn, error) {
+	switch c := v.(type) {
+	case *TCPConn:
+		if c != nil {
+			return c.stream(), nil
+		}
+	case *UnixSocketConn:
+		if c != nil {
+			return c.stream(), nil
+		}
+	case *UDPConn:
+		return nil, syscall.EOPNOTSUPP
+	default:
+		return nil, nil
+	}
+	return nil, syscall.EINVAL
+}
+
+func (c *streamConn) copyConn(s *streamConn, count int64) (int64, error) {
 	if s == nil || s == c {
 		return 0, syscall.EINVAL
 	}
@@ -247,7 +272,7 @@ func (c *TCPConn) copyConn(s *TCPConn, count int64) (int64, error) {
 }
 
 // Read straight into a queue segment so a short write needs no second copy.
-func (c *TCPConn) spliceBufferedLocked(src *TCPConn, size int) (int, error) {
+func (c *streamConn) spliceBufferedLocked(src *streamConn, size int) (int, error) {
 	s, err := c.r.pool.acquire(size)
 	if err != nil {
 		c.failLocked(err)
