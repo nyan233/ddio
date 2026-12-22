@@ -25,6 +25,19 @@ func TestReactorCountDefaultsToGOMAXPROCS(t *testing.T) {
 	}
 }
 
+func TestOnDataReadBufferSize(t *testing.T) {
+	for _, tc := range []struct{ configured, want int }{{0, 64 << 10}, {16 << 10, 16 << 10}} {
+		e := testEngine(t, EngineConfig{
+			Reactors:       1,
+			ReadBufferSize: tc.configured,
+			Handler:        Handler{OnData: func(Conn, []byte) {}},
+		})
+		if got := len(e.loops[0].readBuf); got != tc.want {
+			t.Errorf("ReadBufferSize = %d allocated %d bytes, want %d", tc.configured, got, tc.want)
+		}
+	}
+}
+
 func TestAsyncReply(t *testing.T) {
 	opened := make(chan Conn, 2)
 	read := make(chan Conn, 1)

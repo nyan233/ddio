@@ -87,7 +87,7 @@ printf 'ping\n' | nc -u -w 1 127.0.0.1 9000
 
 - **TCP 和 Unix 流**每次交付一段字节。一次回调可能只包含半条消息，也可能包含多条，应用负责分帧。
 - **UDP** 每次交付一个完整数据报，包括空报文。回调里的 `c.Write` 会回复当前发送方。所有发送方共享监听 socket 的 ID、Session 和截止时间，**调用 `c.Close()` 会关闭整个 UDP 监听**。
-- **缓冲区**由执行读取的 Reactor 或 Worker 复用。`p` 只在 `OnData` 返回前有效，可以直接传给 `Write`。若要交给其他 goroutine 处理，先用 `append([]byte(nil), p...)` 复制。
+- **缓冲区**由执行读取的 Reactor 或 Worker 复用。流式 `OnData` 的读缓冲默认是 64 KiB，可通过 `EngineConfig.ReadBufferSize` 调整。`p` 只在 `OnData` 返回前有效，可以直接传给 `Write`。若要交给其他 goroutine 处理，先用 `append([]byte(nil), p...)` 复制。
 
 ## 自定义读取
 

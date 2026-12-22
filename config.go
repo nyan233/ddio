@@ -28,7 +28,7 @@ type EngineConfig struct {
 	EpollOneShot       bool          // use LT + EPOLLONESHOT with workers, ignored by Auto on other backends
 	Balance            Balanced      // nil selects round-robin by connection ID
 	DisableKeepAlive   bool          // suppress TCP keepalive on accepted and dialed sockets, not Attach
-	ReadBufferSize     int           // stream OnData size per reactor or worker, UDP can grow it to 64 KiB
+	ReadBufferSize     int           // stream OnData bytes per reactor or worker (default 64 KiB), UDP can grow smaller buffers
 	MaxWriteBufferSize int           // exclusive limit on unsent payload per stream
 	PoolSize           int           // maximum mapped data capacity in bytes
 	TrimInterval       time.Duration // reclaim idle spans, negative disables automatic trimming
@@ -55,7 +55,7 @@ func (cfg *EngineConfig) defaults() error {
 		cfg.Reactors = runtime.GOMAXPROCS(0)
 	}
 	if cfg.ReadBufferSize == 0 {
-		cfg.ReadBufferSize = 16 << 10
+		cfg.ReadBufferSize = 64 << 10
 	}
 	if cfg.MaxWriteBufferSize == 0 {
 		cfg.MaxWriteBufferSize = 16 << 20

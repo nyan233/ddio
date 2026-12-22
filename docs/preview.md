@@ -13,7 +13,7 @@
 | [流式写入](../write.go) | TCP 和 Unix 流最多 4 次预写，旧数据优先，最多 16 个向量。异步发送每轮最多 256 KiB。单连接默认积压上限 16 MiB，达到即关闭。读回调可以在任意一次短读后返回 |
 | [UDP](../conn_udp.go) | 一次写入发送一条数据报。每个监听 socket 只触发一次 `OnOpen`，`OnData` 拿到带有当前发送方地址的回复对象。发送缓冲满时返回 `EAGAIN` |
 | [内存池](../pool.go) | 默认全局上限 256 MiB，按整组向下取整。4 KiB 块，每组 64 块。每个 Reactor 最多留一组完全空闲的热备。全局池到达上限时可借走其他 Reactor 的空闲组 |
-| [配置](../config.go) 和 [统计](../stats.go) | 流式 `OnData` 默认由每个 Reactor 或 Worker 复用 16 KiB。`QueuedHandlers` 和 `ParkedHandlers` 分别统计就绪和等待队列空位的任务。默认每 30 秒回收完全空闲的组，负间隔停用定时回收 |
+| [配置](../config.go) 和 [统计](../stats.go) | 流式 `OnData` 默认由每个 Reactor 或 Worker 复用 64 KiB。`QueuedHandlers` 和 `ParkedHandlers` 分别统计就绪和等待队列空位的任务。默认每 30 秒回收完全空闲的组，负间隔停用定时回收 |
 
 Unix 通过匿名映射提供写队列的数据区，Windows 使用 VirtualAlloc。首版只回收完全空闲的组。[回归测试](../pool_test.go) 直接验证写队列内存池的块隔离、首块复用、整组回收与跨 Reactor 调剂。
 
