@@ -3,43 +3,54 @@
 package echo
 
 import (
-	"bufio"
-	"bytes"
 	"log"
-	"net/http"
 	"os"
 	"os/signal"
 
 	"github.com/nyan233/ddio"
+	dhttp "github.com/nyan233/ddio/http"
 )
 
 var response = []byte("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\n\r\nHello World!")
 
-func handle(c ddio.Conn, p []byte) {
-	// Save only an unfinished header. OnData's argument is borrowed.
-	if prev, _ := c.Session().([]byte); len(prev) != 0 {
-		p = append(prev, p...)
-		c.SetSession([]byte(nil))
+func handle(c ddio.Conn, data []byte) {
+	// Keep a parser on the socket only across a fragmented request.
+	var local dhttp.Parser
+	p, _ := c.Session().(*dhttp.Parser)
+	if p == nil {
+		p = &local
 	}
-	for len(p) > 0 {
-		end := bytes.Index(p, []byte("\r\n\r\n"))
-		if end < 0 && len(p) < 16<<10 {
-			c.SetSession(append([]byte(nil), p...))
-			return
-		}
-		if end < 0 || end+4 > 16<<10 {
+	for {
+		n, event, err := p.Next(data)
+		if err != nil {
 			c.Close()
 			return
 		}
-		req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(p[:end+4])))
-		if err != nil || req.Method != "GET" || req.ContentLength != 0 || len(req.TransferEncoding) != 0 {
-			c.Close()
+		data = data[n:]
+		switch event {
+		case dhttp.NeedMore:
+			if p == &local {
+				saved := local
+				c.SetSession(&saved)
+			}
 			return
+		case dhttp.Headers:
+			h := &p.Header
+			if string(h.Method) != "GET" || h.ContentLength > 0 || h.Chunked {
+				c.Close()
+				return
+			}
+		case dhttp.MessageEnd:
+			if _, err := c.Write(response); err != nil {
+				return
+			}
+			if len(data) == 0 {
+				if p != &local {
+					c.SetSession(nil)
+				}
+				return
+			}
 		}
-		if _, err = c.Write(response); err != nil {
-			return
-		}
-		p = p[end+4:]
 	}
 }
 
