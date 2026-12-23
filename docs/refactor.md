@@ -45,7 +45,7 @@ ddio 管理 TCP 连接、事件通知和有界的待发送数据。应用控制�
 
 1. **启动**。先校验地址、回调和资源上限，完成后端选择及初始化，再启动接入。监听多个地址时共享一组 Reactor。`SO_REUSEPORT` 可用时允许多个监听者，否则每个地址一个监听者。任一步失败都按逆序释放本次已创建的资源。
 2. **接入**。服务端在 Accept 后、客户端在提交 connect 前分配 Reactor。默认按递增连接 ID 轮询，连接在关闭前归属不变。自定义 [Balanced](../interface.go) 只需实现 `Target`，同一个 Engine 串行调用该方法。
-3. **发布**。所属 Reactor 建立连接表项，完成注册，串行调用 `OnOpen`，之后才派发读取回调。连接持有稳定 ID，事件携带可验证的注册标识，防止 FD 被复用后旧事件命中新连接。平台句柄保留原生宽度，不能沿用 [Event](../event.go) 的 `int32` 存储所有平台句柄。
+3. **发布**。所属 Reactor 建立连接表项，完成注册，串行调用 `OnOpen`，之后才派发读取回调。每条连接都有稳定的公开 ID。Reactor 按 FD 索引连接，[事件](../event.go) 使用 `int` 保存描述符，保留 Windows 句柄的原生宽度。
 4. **运行**。同一连接的回调默认在所属 Reactor 上串行执行。启用 [Worker 模式](#worker-调度) 后，读取数据、执行 `OnData` 和 `OnClose` 由该连接的 Worker 负责。外部 goroutine 可并发调用 `Write` 和 `Close`。Reactor 负责更改监听集合、终结连接及执行定时任务。
 5. **停止**。先停止接入，唤醒所有循环，按立即关闭规则处理存量连接，等待在途操作释放引用，再关闭后端和全局池。启动失败和重复停止都不能遗留 FD、映射或 goroutine。
 
@@ -61,11 +61,15 @@ ddio 管理 TCP 连接、事件通知和有界的待发送数据。应用控制�
 
 调用方释放所有连接锁后再入队，包括转发时的源连接和目标连接。只有队列从空变为非空时才需要唤醒。队列锁保护入队和在途唤醒计数，实际的 `wake` 在锁外执行。停止后拒绝新增任务，等待已经登记的唤醒完成再销毁后端。
 
-跨线程任务携带连接 ID 和代次。任务执行时以当前连接状态为准。过期任务直接丢弃。等待后端时使用最近的定时器到期时间，统一处理超时单位、`EINTR` 和真实错误。[epoll 等待](../poller_epoll.go) 将正超时向上取整到毫秒，[kqueue 等待](../poller_kqueue.go) 保留亚秒精度。
+注册和 Worker 读完成通知直接携带原连接对象。写入、关闭、截止时间更新和拨号取消只持有公共的 `*connBase`。Reactor 用它的 FD 找到当前连接，核对公共对象指针一致后再同步状态。即使 FD 已复用，旧通知也无法作用于新连接。
+
+等待后端时使用最近的定时器到期时间，统一处理超时单位、`EINTR` 和真实错误。[epoll 等待](../poller_epoll.go) 将正超时向上取整到毫秒，[kqueue 等待](../poller_kqueue.go) 保留亚秒精度。
 
 ## 3. 连接接口与读路径
 
-对外保留 [`Conn` 接口](../interface.go)。Reactor 按唯一 ID 保存具体连接，注册时传入连接对象，后续跨线程通知只需连接 ID。注销后到达的通知找不到原连接时直接丢弃。
+对外保留 [`Conn` 接口](../interface.go)。每个 Reactor 独占一张 `map[int]reactorConn`。epoll、kqueue 和 poll 返回 FD，每个就绪事件只查一次连接表。运行期间，新连接只在处理控制队列时注册，当前批次的事件处理完之前，复用 FD 的新连接无法替换旧表项。IOCP 的读和建连操作持有原连接的 `*connBase`，取出完成通知时先丢弃已关闭对象的结果。
+
+连接对象由 Go GC 回收，关闭后不会重新初始化为其他连接。仍被任务或业务持有的旧对象始终保留关闭状态。缓冲区的复用与连接对象的生命周期独立。
 
 - [`connBase`](../conn.go) 管理 fd、所属 Reactor、ID、锁、会话、截止时间、拨号和关闭状态。定时器直接引用这份公共状态。
 - [`TCPConn`](../conn_tcp.go) 保存 IP 和端口并配置 TCP 选项。[`UnixSocketConn`](../conn_unix_socket.go) 保存 Unix 地址。两者各自内嵌 [`streamConn`](../conn_stream.go)，复用流式读取、分段写队列、文件传输和连接转发。
@@ -117,8 +121,8 @@ type Conn interface {
 `HandlerWorkers > 0` 时，[Engine](../engine.go) 启动固定数量的 [Worker](../handler_worker.go)。所有 Reactor 共享这组 goroutine，按 `hash(fd) % HandlerWorkers` 派发。`OnOpen` 和成功拨号的完成回调先在 Reactor 执行。即使同时提供了 `OnData`，启用 Worker 并注册 `OnRead` 也会在创建 Engine 时返回错误。
 
 1. Reactor 标记 `readPending` 并暂停读通知。每个 socket 最多有一个排队中或执行中的读任务。写监听、定时器和关闭仍由 Reactor 独立推进。
-2. 每个 Worker 有 `HandlerQueueSize` 个就绪槽，默认 1024。满时，Reactor 按 Worker 记录等候的连接 ID，同一对 Reactor 和 Worker 只登记一次等待。Worker 取走任务时，把空位交给最先等待的 Reactor。后者跳过已失效的 ID，按顺序补交任务。就绪队列和等候列表均不存放数据包。
-3. Worker 收到任务才读取，按需复用自己的读缓冲和 UDP 批量接收状态。仅在系统读取期间保护 fd，进入用户回调前解除保护。回调结束后通过控制队列提交连接 ID。Reactor 查表确认原连接仍然有效后恢复读通知。
+2. 每个 Worker 有 `HandlerQueueSize` 个就绪槽，默认 1024。满时，Reactor 按 Worker 暂存任务，同一对 Reactor 和 Worker 只登记一次等待。Worker 取走任务时，把空位交给最先等待的 Reactor。后者跳过已关闭连接的读任务，按顺序补交其余任务。就绪队列和等候列表均持有原连接引用，不存放数据包。
+3. Worker 收到任务才读取，按需复用自己的读缓冲和 UDP 批量接收状态。仅在系统读取期间保护 fd，进入用户回调前解除保护。回调结束后通过控制队列提交原连接。Reactor 直接检查其关闭状态和 `readPending`，确认有效后恢复读通知。
 4. 关闭时 Reactor 可以立即回收 fd 和积压写段。已开始的回调仍持有 Session，终结任务携带原连接对象并发给同一 Worker。停机时取消未开始的读取，等全部 Reactor 退出后，Worker 处理完剩余终结任务再退出。`HandlerQueueSize` 只限制就绪队列，等待空位的关闭任务仍保留连接和 Session。
 
 Linux 默认使用 LT。暂停读取且没有待写数据时，普通 LT 暂时移除注册，避免挂断事件反复唤醒。可选的 `EpollOneShot` 让内核在派发后自动停用整个注册，通常只需在读完成后执行一次 `MOD`。如果写队列仍有积压，Reactor 会单独恢复写通知。仅可写事件也会消耗一次注册，因此必须同时恢复仍然需要的读写兴趣。唤醒管道和正在建连的 socket 始终使用普通 LT。

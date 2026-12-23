@@ -77,9 +77,9 @@ func (e *Engine) init() error {
 				ep.enableOneShot()
 			}
 		}
-		r := &reactor{e: e, p: p, pool: &e.pool.locals[i], conns: make(map[uint64]reactorConn), drained: make(chan struct{}, 1)}
+		r := &reactor{e: e, p: p, pool: &e.pool.locals[i], conns: make(map[int]reactorConn), drained: make(chan struct{}, 1)}
 		if e.cfg.HandlerWorkers > 0 {
-			r.parked = make([][]parkedHandler, e.cfg.HandlerWorkers)
+			r.parked = make([][]handlerTask, e.cfg.HandlerWorkers)
 		} else if e.cfg.Handler.OnRead == nil {
 			r.readBuf = make([]byte, e.cfg.ReadBufferSize)
 		}

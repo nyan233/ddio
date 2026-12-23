@@ -56,7 +56,7 @@ func (e *Engine) register(conn reactorConn, session any, dial *dialAttempt) erro
 	if err := e.assign(c, session, dial); err != nil {
 		return err
 	}
-	if !c.r.enqueue(connCommand{add: conn}) {
+	if !c.r.enqueue(connCommand{conn: conn}) {
 		sock.Close(c.fd)
 		return ErrEngineClosed
 	}

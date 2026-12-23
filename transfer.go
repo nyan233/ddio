@@ -263,7 +263,7 @@ func (c *streamConn) copyConn(s *streamConn, count int64) (int64, error) {
 		notifySecond := second.unlockForSync()
 		first.unlockAndNotify()
 		if notifySecond {
-			second.r.enqueue(connCommand{id: second.id})
+			second.r.enqueue(connCommand{update: second.base()})
 		}
 	}()
 	if s.isClosing() || c.isClosing() {

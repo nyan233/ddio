@@ -135,7 +135,7 @@ func (c *connBase) unlockForSync() bool {
 
 func (c *connBase) unlockAndNotify() {
 	if c.unlockForSync() {
-		c.r.enqueue(connCommand{id: c.id})
+		c.r.enqueue(connCommand{update: c})
 	}
 }
 

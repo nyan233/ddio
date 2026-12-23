@@ -56,8 +56,8 @@ func TestIOCPCloseBeforeConnectCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const id = 42
-	if err := p.connect(fd, id, peer); err != nil {
+	c := newTCPConn(fd)
+	if err := p.connect(c.base(), peer); err != nil {
 		sock.Close(fd)
 		t.Fatal(err)
 	}
@@ -65,12 +65,13 @@ func TestIOCPCloseBeforeConnectCompletion(t *testing.T) {
 	// must remain live until its one completion has been dequeued.
 	p.remove(fd)
 	sock.Close(fd)
+	c.finish()
 	if n := len(p.(*iocp).pending); n != 1 {
 		t.Fatalf("pending after close = %d, want 1", n)
 	}
 	var events [1]event
 	n, err := p.wait(events[:], 3*time.Second)
-	if err != nil || n != 1 || events[0].id != id || events[0].read || len(p.(*iocp).pending) != 0 {
+	if err != nil || n != 0 || len(p.(*iocp).pending) != 0 {
 		t.Fatalf("completion n=%d event=%+v err=%v", n, events[0], err)
 	}
 }

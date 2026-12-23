@@ -13,16 +13,11 @@ type readBuffers struct {
 	packets sock.PacketReader
 }
 
+// Both queued and parked tasks retain the original socket. A close still
+// needs its callback after removal from the reactor's descriptor table.
 type handlerTask struct {
 	conn  reactorConn
 	close bool
-}
-
-// A parked read only needs an ID. A close retains the original object
-// after it leaves the reactor's map, even if the OS reuses its fd.
-type parkedHandler struct {
-	readID  uint64
-	closing reactorConn
 }
 
 type handlerWorker struct {
@@ -93,15 +88,12 @@ func (r *reactor) submitHandler(conn reactorConn, closing bool) {
 	c := conn.base()
 	w := r.e.handlerFor(c.fd)
 	q := &r.parked[w.index]
+	task := handlerTask{conn: conn, close: closing}
 	if len(*q) == 0 && w.reserve(r) {
-		w.tasks <- handlerTask{conn: conn, close: closing}
+		w.tasks <- task
 		return
 	}
-	if closing {
-		*q = append(*q, parkedHandler{closing: conn})
-	} else {
-		*q = append(*q, parkedHandler{readID: c.id})
-	}
+	*q = append(*q, task)
 	w.parked.Add(1)
 }
 
@@ -111,20 +103,16 @@ func (r *reactor) resumeHandler(w *handlerWorker) {
 	q := &r.parked[w.index]
 	for len(*q) > 0 {
 		next := (*q)[0]
-		(*q)[0] = parkedHandler{}
+		(*q)[0] = handlerTask{}
 		*q = (*q)[1:]
 		if len(*q) == 0 {
 			*q = nil // don't pin a burst's backing array on an idle reactor
 		}
 		w.parked.Add(-1)
-		conn := next.closing
-		if conn == nil {
-			conn = r.conns[next.readID]
-			if conn == nil || conn.base().isClosing() {
-				continue
-			}
+		if !next.close && next.conn.base().isClosing() {
+			continue
 		}
-		w.tasks <- handlerTask{conn: conn, close: next.closing != nil}
+		w.tasks <- next
 		if len(*q) == 0 || !w.reserve(r) {
 			return
 		}
@@ -156,7 +144,7 @@ func (w *handlerWorker) run(e *Engine) {
 			}
 		}
 		if !c.isClosing() {
-			c.r.enqueue(connCommand{id: c.id, readDone: true})
+			c.r.enqueue(connCommand{conn: t.conn, readDone: true})
 		}
 	}
 	// Closing tasks happens after every reactor exits. Reads are cancelled,
@@ -164,8 +152,8 @@ func (w *handlerWorker) run(e *Engine) {
 	for _, r := range e.loops {
 		for _, p := range r.parked[w.index] {
 			w.parked.Add(-1)
-			if p.closing != nil {
-				finishHandler(e.cfg.Handler, p.closing)
+			if p.close {
+				finishHandler(e.cfg.Handler, p.conn)
 			}
 		}
 		r.parked[w.index] = nil
@@ -207,11 +195,7 @@ func (r *reactor) workerEvent(conn reactorConn, ev event) {
 	}
 }
 
-func (r *reactor) resumeRead(id uint64) {
-	conn := r.conns[id]
-	if conn == nil {
-		return
-	}
+func (r *reactor) resumeRead(conn reactorConn) {
 	c := conn.base()
 	if !c.readPending || c.isClosing() {
 		return

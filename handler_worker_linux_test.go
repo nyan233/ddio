@@ -25,8 +25,7 @@ func TestWorkerEpollOneShot(t *testing.T) {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 	c := newTCPConn(fds[0])
-	c.id = 1
-	if err := p.add(c.fd, c.id); err != nil {
+	if err := p.add(c.base()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := unix.Write(fds[1], []byte("still readable")); err != nil {
@@ -37,7 +36,7 @@ func TestWorkerEpollOneShot(t *testing.T) {
 		t.Helper()
 		n, err := p.wait(events[:], time.Second)
 		ev := events[0]
-		if err != nil || n != 1 || ev.id != c.id || !ev.rearm || ev.read != read || ev.write != write {
+		if err != nil || n != 1 || ev.fd != c.fd || !ev.rearm || ev.read != read || ev.write != write {
 			t.Fatalf("got %d %+v, err %v", n, ev, err)
 		}
 		if n, err := p.wait(events[:], 0); n != 0 || err != nil {

@@ -27,8 +27,8 @@ func (e *Engine) listenUDP(network, address string) error {
 		sock.Close(fd)
 		return &net.OpError{Op: "listen", Net: network, Addr: a, Err: err}
 	}
-	r.conns[c.id] = c
-	r.inbox = append(r.inbox, connCommand{id: c.id})
+	r.conns[c.fd] = c
+	r.inbox = append(r.inbox, connCommand{conn: c})
 	e.addrs = append(e.addrs, c.LocalAddr)
 	return nil
 }

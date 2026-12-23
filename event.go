@@ -8,13 +8,15 @@ import (
 
 const batchSize = 256
 
-// Only wake is called from another thread. ID zero is reserved for wakeups.
+// Only wake is called from another thread. Readiness is dispatched by fd.
+// Completion backends must discard operations for retired sockets before
+// returning an fd, since their notifications can outlive the registration.
 type poller interface {
 	name() Backend
-	add(fd int, id uint64) error
+	add(*connBase) error
 	// connect registers a pending socket. Only finishConnect enables reads.
-	connect(fd int, id uint64, peer sock.Addr) error
-	finishConnect(fd int, id uint64) error
+	connect(*connBase, sock.Addr) error
+	finishConnect(*connBase) error
 	// Workers pause read interest until the callback has returned.
 	setRead(reactorConn, bool) error
 	setWrite(c *streamConn, on bool) error
@@ -27,12 +29,12 @@ type poller interface {
 // Inline callbacks only need explicit rearming on completion backends.
 // In worker mode all backends resume reads through setRead.
 type readArmer interface {
-	addPacket(fd int, id uint64) error
-	armRead(fd int, id uint64, packet bool) error
+	addPacket(*connBase) error
+	armRead(c *connBase, packet bool) error
 }
 
 type event struct {
-	id          uint64
+	fd          int
 	read, write bool
 	rearm       bool // delivery disabled both interests (epoll one-shot)
 	err         error

@@ -26,11 +26,10 @@ func openPoller(backend Backend) (poller, error) {
 	return p, nil
 }
 
-// Poll uses parallel arrays. Index zero always belongs to the wake socket.
+// Index zero always belongs to the wake socket.
 type pollSet struct {
 	waker
 	fds    []sock.PollFD
-	ids    []uint64
 	slots  map[int]int
 	cursor int
 }
@@ -41,32 +40,31 @@ func newPoll() (poller, error) {
 		return nil, err
 	}
 	p := &pollSet{waker: w, slots: make(map[int]int)}
-	p.add(w.reader, 0)
+	p.watch(w.reader, sock.PollRead)
 	return p, nil
 }
 
 func (*pollSet) name() Backend { return Poll }
-func (p *pollSet) add(fd int, id uint64) error {
-	p.watch(fd, id, sock.PollRead)
+func (p *pollSet) add(c *connBase) error {
+	p.watch(c.fd, sock.PollRead)
 	return nil
 }
-func (p *pollSet) watch(fd int, id uint64, events int16) {
+func (p *pollSet) watch(fd int, events int16) {
 	p.slots[fd] = len(p.fds)
 	p.fds = append(p.fds, sock.NewPollFD(fd, events))
-	p.ids = append(p.ids, id)
 }
-func (p *pollSet) connect(fd int, id uint64, peer sock.Addr) error {
-	if err := sock.StartConnect(fd, peer); err != nil {
+func (p *pollSet) connect(c *connBase, peer sock.Addr) error {
+	if err := sock.StartConnect(c.fd, peer); err != nil {
 		return err
 	}
-	p.watch(fd, id, sock.PollWrite)
+	p.watch(c.fd, sock.PollWrite)
 	return nil
 }
-func (p *pollSet) finishConnect(fd int, id uint64) error {
-	if err := sock.CheckConnect(fd); err != nil {
+func (p *pollSet) finishConnect(c *connBase) error {
+	if err := sock.CheckConnect(c.fd); err != nil {
 		return err
 	}
-	p.fds[p.slots[fd]].Events = sock.PollRead
+	p.fds[p.slots[c.fd]].Events = sock.PollRead
 	return nil
 }
 func (p *pollSet) setWrite(c *streamConn, on bool) error {
@@ -77,9 +75,6 @@ func (p *pollSet) setRead(conn reactorConn, on bool) error {
 }
 func (p *pollSet) interest(c *connBase, read, write bool) error {
 	i, ok := p.slots[c.fd]
-	if ok && p.ids[i] != c.id {
-		return ErrConnClosed
-	}
 	var events int16
 	if read {
 		events |= sock.PollRead
@@ -92,7 +87,7 @@ func (p *pollSet) interest(c *connBase, read, write bool) error {
 		// Even a zero mask reports terminal conditions on a paused socket.
 		p.remove(c.fd)
 	case !ok:
-		p.watch(c.fd, c.id, events)
+		p.watch(c.fd, events)
 	default:
 		p.fds[i].Events = events
 	}
@@ -104,10 +99,10 @@ func (p *pollSet) remove(fd int) {
 		return
 	}
 	last := len(p.fds) - 1
-	p.fds[i], p.ids[i] = p.fds[last], p.ids[last]
+	p.fds[i] = p.fds[last]
 	p.slots[int(p.fds[i].Fd)] = i
 	delete(p.slots, fd)
-	p.fds, p.ids = p.fds[:last], p.ids[:last]
+	p.fds = p.fds[:last]
 }
 func (p *pollSet) wait(dst []event, d time.Duration) (int, error) {
 	n, err := sock.Poll(p.fds, timeoutMillis(d))
@@ -130,7 +125,7 @@ func (p *pollSet) wait(dst []event, d time.Duration) (int, error) {
 			p.drain()
 			continue
 		}
-		dst[out] = event{id: p.ids[i], read: flags&(sock.PollRead|sock.PollBroken) != 0, write: flags&sock.PollWrite != 0}
+		dst[out] = event{fd: int(p.fds[i].Fd), read: flags&(sock.PollRead|sock.PollBroken) != 0, write: flags&sock.PollWrite != 0}
 		out++
 	}
 	return out, nil

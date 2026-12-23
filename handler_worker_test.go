@@ -282,6 +282,39 @@ func TestWorkerQueuePressure(t *testing.T) {
 	})
 }
 
+func TestLateCommandsAfterFDReuse(t *testing.T) {
+	// Run the inbox synchronously so descriptor reuse and the order of
+	// completions do not depend on the OS allocator or goroutine scheduling.
+	p, err := newPoll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	r := &reactor{p: p, conns: make(map[int]reactorConn)}
+	poll := p.(*pollSet)
+	fd := poll.writer // a valid fd outside the monitored set
+	old, next := newTCPConn(fd), newTCPConn(fd)
+	old.r, old.opened, old.readPending = r, true, true
+	next.r, next.opened, next.readPending = r, true, true
+	old.id, next.id = 1, 2
+	old.closeLocked(nil) // removed from the poller, OnClose still pending
+	r.conns[fd] = next
+	if err := next.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	r.apply(connCommand{conn: old, readDone: true}, false)
+	r.apply(connCommand{update: old.base()}, false)
+	if !next.readPending || len(r.timers) != 0 || len(poll.fds) != 1 {
+		t.Fatal("stale command rearmed a socket or applied the replacement's deadline")
+	}
+	r.apply(r.inbox[0], false)
+	r.apply(connCommand{conn: next, readDone: true}, false)
+	if next.readPending || len(r.timers) != 1 || len(poll.fds) != 2 {
+		t.Fatal("replacement lost its own commands")
+	}
+}
+
 func checkWorkerQueue(t *testing.T, cfg EngineConfig, shutdown bool) {
 	gate, release := workerGate()
 	defer release()
@@ -338,7 +371,7 @@ func checkWorkerQueue(t *testing.T, cfg EngineConfig, shutdown bool) {
 		}
 	} else {
 		// Retire a socket while its read is still outstanding.
-		// Even if its fd is reused, only the new ID may resume.
+		// Even if its fd is reused, only the new socket may resume.
 		if err := last.Close(); err != nil {
 			t.Fatal(err)
 		}

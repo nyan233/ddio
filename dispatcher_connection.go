@@ -16,8 +16,8 @@ type reactor struct {
 	pool *localPool
 	pipe splicePipe
 	readBuffers
-	parked  [][]parkedHandler
-	conns   map[uint64]reactorConn
+	parked  [][]handlerTask
+	conns   map[int]reactorConn // fd -> socket, owned by this reactor
 	timers  timerHeap
 	drained chan struct{}                    // a closing connection has no remaining users
 	send    func(int, [][]byte) (int, error) // optional syscall substitute for deterministic short writes
@@ -30,12 +30,12 @@ type reactor struct {
 	wakes   sync.WaitGroup // registered under mu, drained before poller shutdown
 }
 
-// Only the initial registration carries a concrete socket. Later updates
-// use the unique ID, so connBase needs no back pointer to a protocol type.
-// A command arriving after retirement cannot match a reused descriptor.
+// Registration and worker completions carry the socket itself. Methods on
+// connBase only have the embedded base, which also identifies the original
+// socket without a back pointer in every connection.
 type connCommand struct {
-	add      reactorConn
-	id       uint64
+	conn     reactorConn
+	update   *connBase
 	readDone bool
 	slot     *handlerWorker
 }
@@ -73,6 +73,30 @@ func (r *reactor) stop() {
 	r.wakes.Done()
 }
 
+func (r *reactor) apply(cmd connCommand, stop bool) {
+	switch {
+	case cmd.slot != nil:
+		if stop {
+			cmd.slot.release()
+		} else {
+			r.resumeHandler(cmd.slot)
+		}
+	case cmd.readDone:
+		if !stop {
+			r.resumeRead(cmd.conn)
+		}
+	case cmd.update != nil:
+		// A delayed close, deadline or dial cancellation must not touch
+		// a new socket that inherited the same descriptor.
+		c := cmd.update
+		if conn := r.conns[c.fd]; conn != nil && conn.base() == c {
+			r.syncConn(conn, stop)
+		}
+	default:
+		r.syncConn(cmd.conn, stop)
+	}
+}
+
 func (r *reactor) run() {
 	defer r.e.workers.Done()
 	defer r.p.close()
@@ -87,27 +111,7 @@ func (r *reactor) run() {
 		r.mu.Unlock()
 		for i, cmd := range work {
 			work[i] = connCommand{}
-			if cmd.slot != nil {
-				if stop {
-					cmd.slot.release()
-				} else {
-					r.resumeHandler(cmd.slot)
-				}
-				continue
-			}
-			if cmd.readDone {
-				if !stop {
-					r.resumeRead(cmd.id)
-				}
-				continue
-			}
-			conn := cmd.add
-			if conn == nil {
-				conn = r.conns[cmd.id]
-			}
-			if conn != nil {
-				r.syncConn(conn, stop)
-			}
+			r.apply(cmd, stop)
 		}
 		if stop {
 			for _, c := range r.conns {
@@ -134,8 +138,10 @@ func (r *reactor) run() {
 			}
 			continue
 		}
+		// Registrations always go through the inbox. Even if a callback
+		// closes a socket, no replacement can enter this table mid-batch.
 		for _, ev := range events[:n] {
-			conn := r.conns[ev.id]
+			conn := r.conns[ev.fd]
 			if conn == nil {
 				continue
 			}
@@ -159,7 +165,7 @@ func (r *reactor) run() {
 				r.read(conn)
 				if armer != nil && !c.isClosing() {
 					_, packet := conn.(*UDPConn)
-					if err := armer.armRead(c.fd, c.id, packet); err != nil {
+					if err := armer.armRead(c, packet); err != nil {
 						c.terminate(err)
 					}
 				}
@@ -177,9 +183,9 @@ func (r *reactor) addRead(conn reactorConn) error {
 	c := conn.base()
 	_, packet := conn.(*UDPConn)
 	if a, ok := r.p.(readArmer); ok && packet {
-		return a.addPacket(c.fd, c.id)
+		return a.addPacket(c)
 	}
-	return r.p.add(c.fd, c.id)
+	return r.p.add(c)
 }
 
 func (r *reactor) read(c reactorConn) {
@@ -234,7 +240,7 @@ func (r *reactor) syncConn(conn reactorConn, stop bool) {
 			<-r.drained
 		}
 		r.p.remove(c.fd)
-		delete(r.conns, c.id)
+		delete(r.conns, c.fd)
 		r.pool.global.stats.connections.Add(-1)
 		sock.Close(c.fd)
 		if stream != nil {

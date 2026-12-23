@@ -33,7 +33,7 @@ func nativePoller() (poller, error) {
 		return nil, err
 	}
 	p := &epoll{fd: fd, waker: w}
-	if err = p.add(w.reader, 0); err != nil {
+	if err = p.control(unix.EPOLL_CTL_ADD, w.reader, epollRead); err != nil {
 		p.close()
 		return nil, err
 	}
@@ -47,22 +47,22 @@ const epollRead = unix.EPOLLIN | unix.EPOLLRDHUP
 // The wake pipe is already registered and must always remain level-triggered.
 func (p *epoll) enableOneShot() { p.oneShot = true }
 
-func (p *epoll) add(fd int, id uint64) error {
-	return p.arm(unix.EPOLL_CTL_ADD, fd, id, epollRead)
+func (p *epoll) add(c *connBase) error {
+	return p.arm(unix.EPOLL_CTL_ADD, c.fd, epollRead)
 }
-func (p *epoll) connect(fd int, id uint64, peer sock.Addr) error {
-	if err := sock.StartConnect(fd, peer); err != nil {
+func (p *epoll) connect(c *connBase, peer sock.Addr) error {
+	if err := sock.StartConnect(c.fd, peer); err != nil {
 		return err
 	}
 	// CheckConnect can still return ErrConnectPending. Keep the dial LT
 	// until finishConnect switches it to the normal read registration.
-	return p.control(unix.EPOLL_CTL_ADD, fd, id, unix.EPOLLOUT)
+	return p.control(unix.EPOLL_CTL_ADD, c.fd, unix.EPOLLOUT)
 }
-func (p *epoll) finishConnect(fd int, id uint64) error {
-	if err := sock.CheckConnect(fd); err != nil {
+func (p *epoll) finishConnect(c *connBase) error {
+	if err := sock.CheckConnect(c.fd); err != nil {
 		return err
 	}
-	return p.arm(unix.EPOLL_CTL_MOD, fd, id, epollRead)
+	return p.arm(unix.EPOLL_CTL_MOD, c.fd, epollRead)
 }
 func (p *epoll) setWrite(c *streamConn, on bool) error {
 	return p.interest(c.base(), !c.readPending, on)
@@ -98,7 +98,7 @@ func (p *epoll) interest(c *connBase, read, write bool) error {
 		op = unix.EPOLL_CTL_ADD
 		c.detached = false
 	}
-	return p.arm(op, c.fd, c.id, events)
+	return p.arm(op, c.fd, events)
 }
 func (p *epoll) remove(fd int) { _ = unix.EpollCtl(p.fd, unix.EPOLL_CTL_DEL, fd, nil) }
 func (p *epoll) wait(dst []event, d time.Duration) (int, error) {
@@ -108,27 +108,26 @@ func (p *epoll) wait(dst []event, d time.Duration) (int, error) {
 	}
 	out := 0
 	for _, ev := range p.events[:n] {
-		id := uint64(uint32(ev.Fd)) | uint64(uint32(ev.Pad))<<32
-		if id == 0 {
+		fd := int(ev.Fd)
+		if fd == p.reader {
 			p.drain()
 			continue
 		}
-		dst[out] = event{id: id, read: ev.Events&(epollRead|unix.EPOLLERR|unix.EPOLLHUP) != 0,
+		dst[out] = event{fd: fd, read: ev.Events&(epollRead|unix.EPOLLERR|unix.EPOLLHUP) != 0,
 			write: ev.Events&unix.EPOLLOUT != 0, rearm: p.oneShot}
 		out++
 	}
 	return out, nil
 }
 
-func (p *epoll) arm(op, fd int, id uint64, events uint32) error {
-	if p.oneShot && id != 0 {
+func (p *epoll) arm(op, fd int, events uint32) error {
+	if p.oneShot {
 		events |= unix.EPOLLONESHOT
 	}
-	return p.control(op, fd, id, events)
+	return p.control(op, fd, events)
 }
 
-// Pack the registration ID into the 64-bit data union, never a Go pointer.
-func (p *epoll) control(op, fd int, id uint64, events uint32) error {
-	ev := unix.EpollEvent{Events: events, Fd: int32(id), Pad: int32(id >> 32)}
+func (p *epoll) control(op, fd int, events uint32) error {
+	ev := unix.EpollEvent{Events: events, Fd: int32(fd)}
 	return unix.EpollCtl(p.fd, op, fd, &ev)
 }

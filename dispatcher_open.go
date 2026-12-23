@@ -2,9 +2,8 @@ package ddio
 
 import sock "github.com/nyan233/ddio/internal/socket"
 
-// openConn runs on the owning reactor. A pending dial has an ID in conns
-// so that late events cannot match a reused fd, but is not yet visible to
-// handlers or Stats. The inbox delivers both the initial request and cancel.
+// A pending dial is registered by fd but is not yet visible to handlers or
+// Stats. Only the owning reactor publishes or removes the registration.
 func (r *reactor) openConn(conn reactorConn, stop bool, err error) {
 	c := conn.base()
 	c.mu.Lock()
@@ -14,7 +13,7 @@ func (r *reactor) openConn(conn reactorConn, stop bool, err error) {
 	}
 	d := c.dial
 	outbound := d != nil && d.peer != nil
-	registered := r.conns[c.id] == conn
+	registered := r.conns[c.fd] == conn
 	switch {
 	case stop || r.e.ctx.Err() != nil:
 		err = ErrEngineClosed
@@ -26,8 +25,8 @@ func (r *reactor) openConn(conn reactorConn, stop bool, err error) {
 			registered = err == nil
 		}
 	case !registered:
-		if err = r.p.connect(c.fd, c.id, d.peer); err == nil {
-			r.conns[c.id] = conn
+		if err = r.p.connect(c, d.peer); err == nil {
+			r.conns[c.fd] = conn
 			c.update = synced
 			if d.ctx.Done() != nil {
 				d.stop = onCancel(d.ctx, c.wakeDial)
@@ -38,7 +37,7 @@ func (r *reactor) openConn(conn reactorConn, stop bool, err error) {
 		err = d.dialError(err)
 	default:
 		if err == nil {
-			err = r.p.finishConnect(c.fd, c.id)
+			err = r.p.finishConnect(c)
 			if err == sock.ErrConnectPending {
 				c.mu.Unlock()
 				return
@@ -69,7 +68,7 @@ func (r *reactor) openConn(conn reactorConn, stop bool, err error) {
 	if err != nil {
 		if registered {
 			r.p.remove(c.fd)
-			delete(r.conns, c.id)
+			delete(r.conns, c.fd)
 		}
 		sock.Close(c.fd)
 		c.mu.Unlock()
@@ -83,7 +82,7 @@ func (r *reactor) openConn(conn reactorConn, stop bool, err error) {
 	}
 	c.opened = true
 	if !outbound {
-		r.conns[c.id] = conn
+		r.conns[c.fd] = conn
 	}
 	r.pool.global.stats.connections.Add(1)
 	c.mu.Unlock()
