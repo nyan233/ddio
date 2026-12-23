@@ -35,9 +35,18 @@ func (k *kernel) send(_ int, vec [][]byte) (int, error) {
 	return k.Write(p[:n])
 }
 
-func scriptedConn(t *testing.T, limit int) (*TCPConn, *kernel, *Engine) {
+func scriptedConn(t testing.TB, limit int) (*TCPConn, *kernel, *Engine) {
 	t.Helper()
-	e := &Engine{cfg: EngineConfig{MaxWriteBufferSize: limit}, pool: newGlobalPool(1, spanSize*2)}
+	return scriptedConnWithConfig(t, EngineConfig{MaxWriteBufferSize: limit})
+}
+
+func scriptedConnWithConfig(t testing.TB, cfg EngineConfig) (*TCPConn, *kernel, *Engine) {
+	t.Helper()
+	cfg.Handler.OnRead = func(Conn) {}
+	if err := cfg.defaults(); err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{cfg: cfg, pool: newGlobalPool(1, spanSize*2)}
 	k := &kernel{}
 	r := &reactor{e: e, pool: &e.pool.locals[0], send: k.send}
 	c := newTCPConn(0)
@@ -49,6 +58,101 @@ func scriptedConn(t *testing.T, limit int) (*TCPConn, *kernel, *Engine) {
 		}
 	})
 	return c, k, e
+}
+
+func TestMinWriteBufferSize(t *testing.T) {
+	for _, tc := range []struct{ size, limit, payload, want int }{
+		{4 << 10, 0, 1, 4 << 10},
+		{32 << 10, 0, 1, 32 << 10},
+		{0, 8 << 10, 1, 8 << 10},
+		{32 << 10, 8 << 10, 1, 8 << 10},
+		{0, 0, 17 << 10, 20 << 10},
+		{0, 0, spanSize + 1, spanSize + (16 << 10)},
+	} {
+		cfg := EngineConfig{MinWriteBufferSize: tc.size, MaxWriteBufferSize: tc.limit}
+		c, k, e := scriptedConnWithConfig(t, cfg)
+		k.steps = []int{-1}
+		if _, err := c.Write(make([]byte, tc.payload)); err != nil {
+			t.Fatal(err)
+		}
+		if s := e.Stats(); s.QueuedBytes != int64(tc.payload) || s.InUseBytes != int64(tc.want) {
+			t.Errorf("%+v: got %+v", tc, s)
+		}
+	}
+	cfg := EngineConfig{MinWriteBufferSize: -1, Handler: Handler{OnRead: func(Conn) {}}}
+	if err := cfg.defaults(); err == nil {
+		t.Fatal("negative MinWriteBufferSize accepted")
+	}
+}
+
+func TestWriteBufferGrowth(t *testing.T) {
+	const size = 16 << 10
+	c, k, e := scriptedConn(t, 2*spanSize)
+	if _, err := c.Write([]byte("direct")); err != nil || e.Stats().MappedBytes != 0 {
+		t.Fatal(err, e.Stats())
+	}
+	k.steps = []int{-1, -1, -1}
+	if _, err := c.Write([]byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if s := e.Stats(); s.QueuedBytes != 1 || s.InUseBytes != size {
+		t.Fatal(s)
+	}
+	if _, err := c.SendMsg([]byte("b"), make([]byte, size-2)); err != nil {
+		t.Fatal(err)
+	}
+	if s := e.Stats(); s.QueuedBytes != size || s.InUseBytes != size || c.head != c.tail {
+		t.Fatal("tail was not reused", s)
+	}
+	if _, err := c.Write([]byte("c")); err != nil {
+		t.Fatal(err)
+	}
+	if s := e.Stats(); s.QueuedBytes != size+1 || s.InUseBytes != 2*size {
+		t.Fatal(s)
+	}
+	c.flush()
+	if s := e.Stats(); s.QueuedBytes != 0 || s.InUseBytes != 0 {
+		t.Fatal(s)
+	}
+}
+
+// Isolate the cost of queuing a burst behind a blocked socket and freeing
+// its segments after delivery. No syscalls or simulated kernel copies.
+func BenchmarkWriteQueue(b *testing.B) {
+	for _, tc := range []struct{ count, size int }{
+		{1, 64}, {16, 1024}, {64, 1024}, {1, 64 << 10},
+	} {
+		for _, reserve := range []int{4 << 10, 16 << 10} {
+			name := fmt.Sprintf("%dx%d/reserve=%dKiB", tc.count, tc.size, reserve>>10)
+			b.Run(name, func(b *testing.B) {
+				benchWriteQueue(b, tc.count, tc.size, reserve)
+			})
+		}
+	}
+}
+
+func benchWriteQueue(b *testing.B, count, size, reserve int) {
+	c, _, e := scriptedConnWithConfig(b, EngineConfig{MinWriteBufferSize: reserve})
+	part := make([]byte, size)
+	total := count * size
+	queue := func() {
+		for j := 0; j < count; j++ {
+			if err := c.appendLocked(buffers{part: part}, size); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	queue()
+	capacity := e.Stats().InUseBytes
+	c.consume(total)
+	b.SetBytes(int64(total))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		queue()
+		c.consume(total)
+	}
+	b.ReportMetric(float64(capacity), "pool-B/burst")
 }
 
 func TestPrewriteFIFO(t *testing.T) {
@@ -149,11 +253,11 @@ func TestPoolFailureRollsBack(t *testing.T) {
 }
 
 func TestVectorBudgetPreservesPrefix(t *testing.T) {
-	c, k, _ := scriptedConn(t, 2*spanSize)
+	c, k, e := scriptedConn(t, 2*spanSize)
 	var want bytes.Buffer
 	for i := 0; i < maxVectors+1; i++ {
 		k.steps = []int{-1}
-		p := bytes.Repeat([]byte{byte(i)}, blockSize)
+		p := bytes.Repeat([]byte{byte(i)}, e.cfg.MinWriteBufferSize)
 		want.Write(p)
 		if _, err := c.Write(p); err != nil {
 			t.Fatal(err)

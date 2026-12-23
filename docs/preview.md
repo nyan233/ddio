@@ -10,7 +10,7 @@
 | [Worker](../handler_worker.go) | 默认本地执行。设置 `HandlerWorkers` 后，同一 socket 的读取、`OnData` 和 `OnClose` 在同一个 Worker 上串行处理。`OnOpen` 留在 Reactor。启用 Worker 时不接受 `OnRead` |
 | [客户端拨号](../dial.go) 和 [连接注册](../dispatcher_open.go) | `Dial` 和 `DialAsync` 共享 Reactor 建连流程。IOCP 使用 `ConnectEx`，其他后端通过可写事件和 `SO_ERROR` 判断结果。成功后先执行 `OnOpen` 和拨号完成回调，再派发读事件 |
 | [公共连接状态](../conn.go) 和 [定时器](../timer_heap.go) | 三种连接通过同一套逻辑管理各自的 ID、会话、截止时间和关闭流程。每个设置了截止时间的 socket 最多占用一个堆节点，任一截止时间到期即关闭。零时间取消 |
-| [流式写入](../write.go) | TCP 和 Unix 流最多 4 次预写，旧数据优先，最多 16 个向量。异步发送每轮最多 256 KiB。单连接默认积压上限 16 MiB，达到即关闭。读回调可以在任意一次短读后返回 |
+| [流式写入](../write.go) | TCP 和 Unix 流最多 4 次预写，旧数据优先，最多 16 个向量。`MinWriteBufferSize` 控制 `Write` 和 `SendMsg` 申请新段的最小容量，默认 16 KiB。异步发送每轮最多 256 KiB。`MaxWriteBufferSize` 控制单连接积压上限，默认 16 MiB，达到即关闭。读回调可以在任意一次短读后返回 |
 | [UDP](../conn_udp.go) | 一次写入发送一条数据报。每个监听 socket 只触发一次 `OnOpen`，`OnData` 拿到带有当前发送方地址的回复对象。发送缓冲满时返回 `EAGAIN` |
 | [内存池](../pool.go) | 默认全局上限 256 MiB，按整组向下取整。4 KiB 块，每组 64 块。每个 Reactor 最多留一组完全空闲的热备。全局池到达上限时可借走其他 Reactor 的空闲组 |
 | [配置](../config.go) 和 [统计](../stats.go) | 流式 `OnData` 默认由每个 Reactor 或 Worker 复用 64 KiB。`QueuedHandlers` 和 `ParkedHandlers` 分别统计就绪和等待队列空位的任务。默认每 30 秒回收完全空闲的组，负间隔停用定时回收 |
@@ -151,4 +151,10 @@ go run ./example/capacity -connect 127.0.0.1:19001,127.0.0.1:19002 -connections 
 
 ```sh
 go test -run '^$' -bench BenchmarkPoolFIFO -benchmem -benchtime=150ms -count=5 .
+```
+
+[BenchmarkWriteQueue](../write_test.go) 对比 `MinWriteBufferSize` 设为 4 KiB 和 16 KiB 时的写队列开销。每轮将一批数据追加到空队列，再一次性消费所有段。计时包含内存池借还和数据拷贝，排除预热、系统调用和网络传输。`pool-B/burst` 表示整批入队后占用的池容量，Go 堆分配另计。
+
+```sh
+GOMAXPROCS=1 go test -run '^$' -bench '^BenchmarkWriteQueue$' -benchmem -benchtime=350ms -count=6 .
 ```

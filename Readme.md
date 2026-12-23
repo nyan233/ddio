@@ -180,7 +180,8 @@ flowchart LR
     L -->|是| C["关闭连接"]
 ```
 
-- **单连接积压**由 `MaxWriteBufferSize` 限制，默认 16 MiB。达到上限时返回 `ddio.ErrWriteBufferFull` 并关闭该连接。
+- **写缓冲**按需分配。TCP 和 Unix 流的 `Write`、`SendMsg` 直写成功时无需分配。入队时先复用队尾空间，再按需申请新段。`MinWriteBufferSize` 控制每次申请的最小容量，默认 16 KiB，最高取 `MaxWriteBufferSize`。
+- **单连接积压**由 `MaxWriteBufferSize` 限制，默认 16 MiB。只计算未发送的数据，达到上限时返回 `ddio.ErrWriteBufferFull` 并关闭该连接。
 - **写队列内存**优先从 Reactor 本地池分配，不够时向全局池申请。每个 Engine 的 `PoolSize` 默认为 256 MiB，限制池中数据区的容量。用 `e.Stats()` 查看排队字节和映射容量，用 `e.Trim()` 回收空闲内存组。
 - **UDP** 直接发送，每次写入一条报文。暂时不可写时返回 `EAGAIN`，由应用决定是否重试。报文超过系统允许的大小时可能返回 `EMSGSIZE`。
 

@@ -216,7 +216,13 @@ func (c *streamConn) appendLocked(data buffers, size int) error {
 		need -= len(c.tail.buf) - c.tail.end
 	}
 	for need > 0 {
-		s, err := c.r.pool.acquire(need)
+		// Reserve room for further appends. The pool can return a shorter
+		// run when the available blocks are fragmented.
+		want := need
+		if want < c.r.e.cfg.MinWriteBufferSize {
+			want = c.r.e.cfg.MinWriteBufferSize
+		}
+		s, err := c.r.pool.acquire(want)
 		if err != nil {
 			c.release(first)
 			return err

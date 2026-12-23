@@ -29,7 +29,8 @@ type EngineConfig struct {
 	Balance            Balanced      // nil selects round-robin by connection ID
 	DisableKeepAlive   bool          // suppress TCP keepalive on accepted and dialed sockets, not Attach
 	ReadBufferSize     int           // stream OnData bytes per reactor or worker (default 64 KiB), UDP can grow smaller buffers
-	MaxWriteBufferSize int           // exclusive limit on unsent payload per stream
+	MinWriteBufferSize int           // minimum pool request per new Write or SendMsg segment (default 16 KiB, capped at MaxWriteBufferSize)
+	MaxWriteBufferSize int           // exclusive limit on unsent payload per stream (default 16 MiB)
 	PoolSize           int           // maximum mapped data capacity in bytes
 	TrimInterval       time.Duration // reclaim idle spans, negative disables automatic trimming
 	OnError            func(error)   // accept, registration, UDP receive and engine errors
@@ -57,8 +58,14 @@ func (cfg *EngineConfig) defaults() error {
 	if cfg.ReadBufferSize == 0 {
 		cfg.ReadBufferSize = 64 << 10
 	}
+	if cfg.MinWriteBufferSize == 0 {
+		cfg.MinWriteBufferSize = 16 << 10
+	}
 	if cfg.MaxWriteBufferSize == 0 {
 		cfg.MaxWriteBufferSize = 16 << 20
+	}
+	if cfg.MinWriteBufferSize > cfg.MaxWriteBufferSize {
+		cfg.MinWriteBufferSize = cfg.MaxWriteBufferSize
 	}
 	if cfg.PoolSize == 0 {
 		cfg.PoolSize = 256 << 20
@@ -66,7 +73,7 @@ func (cfg *EngineConfig) defaults() error {
 	if cfg.TrimInterval == 0 {
 		cfg.TrimInterval = 30 * time.Second
 	}
-	if cfg.Reactors < 1 || cfg.ReadBufferSize < 1 || cfg.MaxWriteBufferSize < 1 || cfg.PoolSize < spanSize {
+	if cfg.Reactors < 1 || cfg.ReadBufferSize < 1 || cfg.MinWriteBufferSize < 1 || cfg.MaxWriteBufferSize < 1 || cfg.PoolSize < spanSize {
 		return fmt.Errorf("ddio: invalid reactor count or buffer size (pool requires at least %d bytes)", spanSize)
 	}
 	return nil
