@@ -94,3 +94,30 @@ limactl stop ddio-load
 服务端从建连到恢复空闲的驻留内存峰值需 ≤ 1,000,000,000 字节。预算包含 Go 运行时和实际驻留的映射页，排除客户端进程与内核套接字。Linux 取 `/proc/self/status` 的 `VmHWM` 和 `smaps_rollup` 的 `Rss` 两者最大值。Windows 通过 [GetProcessMemoryInfo](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex) 记录当前和峰值工作集，另报私有提交量 `private_bytes`。
 
 `CPU phase` 按建连、空闲、固定活跃和轮换活跃四个阶段统计服务端进程的用户态与内核态 CPU 时间。Linux 使用 `getrusage`，Windows 使用 [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes)。`cores` 为该阶段 CPU 时间除以实际经过时间，`machine_pct` 为平均占用核数除以逻辑 CPU 数再乘以 100。
+
+## HTTP 服务短测
+
+[HTTP 容量用例](http_linux_test.go) 只在 Linux 上通过 `c1m` 标签和 `DDIO_HTTP_CONNECTIONS` 显式启用。HTTP 服务启用反向代理，独占子进程，使用 4 个 Reactor、128 个监听端口，关闭下游 TCP keepalive，最多保留 256 个空闲上游。客户端和标准库 HTTP 上游都在父进程里。测试只检查服务端进程的 RSS，排除客户端、上游和内核套接字。
+
+```sh
+DDIO_HTTP_CONNECTIONS=5000 go test -tags=c1m ./example/capacity \
+  -run '^TestHTTPCapacity$' -v -count=1 -timeout=15m
+```
+
+可按 5,000 的倍数逐步增至 1,000,000。百万连接建议使用前文的独立 Linux 虚拟机和回环网络命名空间，文件描述符上限使用 1,048,576，预留上游和监听套接字的空间。跨平台编译可复用前文的 `go test -tags=c1m -c` 命令，运行时换成以下参数。
+
+```sh
+DDIO_HTTP_CONNECTIONS=1000000 ./capacity.test \
+  -test.run '^TestHTTPCapacity$' -test.v -test.timeout=15m
+```
+
+下游全部建连后先空闲 2 秒，此时要求上游拨号数为零。随后运行 6 轮，每轮选 5,000 条下游连接，在约 1 秒内错峰发出 GET，检查 200 状态码和带连接编号、轮次的 64 B 响应。前 5 轮复用固定活跃集，最后一轮换一组连接。每轮独立计算客户端往返时间 P99。服务端在建连和请求阶段采样 `smaps_rollup` 的 RSS 以及 `VmHWM`，任一超过十进制 1 GB 会判失败。该短测没有让每条连接都发送请求，也不覆盖大 Body 持续积压。
+
+2026-12-23，Go 1.25.0，Linux ARM64 虚拟机，4 vCPU、13 GiB、epoll LT。以下为接口调整前同一服务端二进制的两次 100 万连接短测，测量的是反向代理路径。每次 30,000 个响应都通过校验，全部上游拨号都发生在第一轮。后五轮的上下界取各轮 P99 的最小值和最大值。
+
+| 运行条件 | 峰值 RSS | 上游拨号 | 复用请求 | 首轮 P99 | 后五轮 P99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 默认运行 | 366.02 MiB | 1,393 | 28,607 | 798.57 ms | 0.44–1.47 ms |
+| 启用 `GODEBUG=gctrace=1` 复测 | 344.72 MiB | 81 | 29,919 | 13.37 ms | 0.38–0.54 ms |
+
+首轮延迟波动较大。复测未重现接近 800 ms 的峰值，暂时不能确认原因。`MaxIdleConns` 仅限制空闲池，冷启动时可以同时建立更多上游连接。部署前应按真实的上游延迟和流量突发程度另测。

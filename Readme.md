@@ -36,7 +36,17 @@ $ curl http://127.0.0.1:8080/
 Hello World!
 ```
 
-示例只处理无请求体的 HTTP GET。[处理代码](example/internal/echo/server.go) 展示了如何保存不完整的请求头，以及如何在一次回调里处理多条请求。
+示例只处理无请求体的 HTTP GET。[处理代码](example/internal/echo/server.go) 展示了如何用 `ddio/http.Parser` 处理分片和流水线请求。
+
+### HTTP/1.1 服务
+
+[`ddio/http`](http/README.md) 提供 `ListenAndServe`、`Server` 和独立的增量解析器。服务端可以直接使用标准库的 `http.Handler`、`http.ServeMux` 和中间件。详见[启动 HTTP 服务](http/README.md#启动-http-服务)。
+
+如果需要流式转发，保持上面的示例运行，另开终端启动[反向代理示例](example/http-proxy/)，然后访问 `http://127.0.0.1:8081/`。
+
+```sh
+go run ./example/http-proxy -listen 127.0.0.1:8081 -upstream 127.0.0.1:8080
+```
 
 ## 接入 Go 项目
 
@@ -195,6 +205,8 @@ flowchart LR
 | `c.CopyTo(file)` | 将本轮读到的数据写入文件。Linux 可使用 `splice` |
 
 `CopyFrom` 和 `CopyTo` 只适用于流，支持与外部 `net.Conn` 转发。磁盘和外部连接的 I/O 可能阻塞。发送文件时，排队的文件区间也计入积压，须保持内容稳定直到对端读完。详见[传输路径与回退条件](docs/refactor.md#45-文件区间管道与分散写)。
+
+使用 `OnRead` 时，TCP 和 Unix 流还实现了 [`ddio.StreamConn`](interface.go)。调用 `SetReadEnabled(false)` 可暂停读通知，写队列仍会继续发送。`NotifyWhenDrained(minPending, fn)` 在积压达到指定字节数时注册一次排空通知并返回 `true`。回调在目标连接的 Reactor 上执行，调用方应同步两端的暂停和恢复状态。连接关闭会取消待处理的通知。
 
 ## 平台支持
 
