@@ -161,21 +161,39 @@ func (r *reactor) run() {
 				r.workerEvent(conn, ev)
 				continue
 			}
-			if ev.read {
-				r.read(conn)
-				if armer != nil && !c.isClosing() {
-					_, packet := conn.(*UDPConn)
-					if err := armer.armRead(c, packet); err != nil {
-						c.terminate(err)
-					}
+			if ev.read && !c.readPending {
+				if armer == nil {
+					r.read(conn)
+				} else {
+					r.readCompletion(conn, armer)
 				}
 			}
-			if ev.write {
+			// Readiness backends can report a hangup even while reads
+			// are disabled. IOCP sends must await their own completion.
+			if ev.write || (armer == nil && ev.read && c.readPending && watchingWrite(conn)) {
 				if s, ok := conn.(streamSocket); ok {
 					s.stream().flush()
 				}
 			}
 		}
+	}
+}
+
+func (r *reactor) readCompletion(conn reactorConn, armer readArmer) {
+	c := conn.base()
+	s, stream := conn.(streamSocket)
+	if !stream || !s.stream().readPaused.Load() {
+		r.read(conn)
+	}
+	if c.isClosing() {
+		return
+	}
+	if stream && s.stream().readPaused.Load() {
+		c.readPending = true
+		return
+	}
+	if err := armer.armRead(c, !stream); err != nil {
+		c.terminate(err)
 	}
 }
 
@@ -224,10 +242,18 @@ func (r *reactor) syncConn(conn reactorConn, stop bool) {
 		c.closeLocked(ErrEngineClosed)
 	}
 	var stream *streamConn
+	var drain func(Conn)
 	if s, ok := conn.(streamSocket); ok {
 		stream = s.stream()
+		if !c.isClosing() && stream.readChanged {
+			stream.readChanged = false
+			stream.syncRead(conn)
+		}
 		if !c.isClosing() {
 			stream.syncWrite()
+		}
+		if stream.pending == 0 || c.isClosing() {
+			drain, stream.drain = stream.drain, nil
 		}
 	}
 	r.updateTimer(c)
@@ -254,4 +280,7 @@ func (r *reactor) syncConn(conn reactorConn, stop bool) {
 		return
 	}
 	c.mu.Unlock()
+	if drain != nil {
+		drain(conn)
+	}
 }

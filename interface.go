@@ -54,6 +54,20 @@ type Conn interface {
 	Session() any
 }
 
+// StreamConn adds flow control for inline OnRead handlers on TCP and Unix
+// sockets. The ordinary write buffer limit still applies.
+type StreamConn interface {
+	Conn
+	// SetReadEnabled changes read interest on the owning reactor. It does
+	// not interrupt an already dispatched callback. Writes remain enabled.
+	SetReadEnabled(enabled bool) error
+	// NotifyWhenDrained atomically checks for at least minPending unsent
+	// bytes and arms a one-shot callback if so. A successful registration
+	// replaces any previous one. The callback runs on the owning reactor
+	// after it observes an empty queue. Close cancels pending notifications.
+	NotifyWhenDrained(minPending int, fn func(Conn)) bool
+}
+
 // Balanced selects a reactor once per connection. Target is serialized by Engine.
 type Balanced interface {
 	Target(reactors, fd int) int

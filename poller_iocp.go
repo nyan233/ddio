@@ -170,6 +170,9 @@ func (p *iocp) completeWrite(c *streamConn, n int, err error) {
 		// Disarm before releasing the lock. A racing Write can then
 		// request a new send without waiting for a second reactor pass.
 		c.setWatching(false)
+		if c.drain != nil {
+			c.requestSyncLocked()
+		}
 		return
 	}
 	if err := p.setWrite(c, true); err != nil {

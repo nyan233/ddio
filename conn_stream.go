@@ -3,6 +3,7 @@ package ddio
 import (
 	"errors"
 	"io"
+	"sync/atomic"
 	"syscall"
 
 	sock "github.com/nyan233/ddio/internal/socket"
@@ -12,9 +13,11 @@ import (
 // Only these sockets need writable notifications or in-flight sends.
 type streamConn struct {
 	connBase
-	head, tail         *segment
-	pending            int
-	watching, inFlight bool
+	head, tail                      *segment
+	drain                           func(Conn)
+	pending                         int
+	watching, inFlight, readChanged bool
+	readPaused                      atomic.Bool
 }
 
 type streamSocket interface {
@@ -24,6 +27,51 @@ type streamSocket interface {
 }
 
 func (c *streamConn) stream() *streamConn { return c }
+
+func (c *streamConn) SetReadEnabled(enabled bool) error {
+	if c.r.e.cfg.Handler.OnRead == nil {
+		return syscall.EOPNOTSUPP
+	}
+	c.mu.Lock()
+	defer c.unlockAndNotify()
+	if c.isClosing() {
+		return ErrConnClosed
+	}
+	paused := !enabled
+	if c.readPaused.Load() != paused {
+		c.readPaused.Store(paused)
+		c.readChanged = true
+		c.requestSyncLocked()
+	}
+	return nil
+}
+
+func (c *streamConn) NotifyWhenDrained(minPending int, fn func(Conn)) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.isClosing() || c.pending == 0 || c.pending < minPending || fn == nil || c.r.e.cfg.Handler.OnRead == nil {
+		return false
+	}
+	c.drain = fn
+	return true
+}
+
+// Only the reactor changes readPending. IOCP cannot disable a zero-byte
+// receive already in flight. Leave it armed until its completion arrives.
+func (c *streamConn) syncRead(conn reactorConn) {
+	paused := c.readPaused.Load()
+	if paused == c.readPending {
+		return
+	}
+	if _, completion := c.r.p.(readArmer); completion && paused {
+		return
+	}
+	if err := c.r.p.setRead(conn, !paused); err != nil {
+		c.failLocked(err)
+		return
+	}
+	c.readPending = paused
+}
 
 // Read makes one nonblocking read. A temporary lack of data returns EAGAIN.
 func (c *streamConn) Read(p []byte) (int, error) {
