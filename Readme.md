@@ -1,7 +1,7 @@
 # ddio
 
 [![Go 1.19+](https://img.shields.io/badge/Go-1.19%2B-007D9C?style=flat-square&logo=go&logoColor=white)](go.mod)
-[![Go CI](https://img.shields.io/github/actions/workflow/status/nyan233/ddio/ci.yml?branch=feature%2Freactor-v1&style=flat-square&label=Go%20CI)](https://github.com/nyan233/ddio/actions/workflows/ci.yml?query=branch%3Afeature%2Freactor-v1)
+[![Go CI](https://img.shields.io/github/actions/workflow/status/nyan233/ddio/ci.yml?branch=main&style=flat-square&label=Go%20CI)](https://github.com/nyan233/ddio/actions/workflows/ci.yml?query=branch%3Amain)
 [![MIT License](https://img.shields.io/badge/license-MIT-007D9C?style=flat-square)](LICENSE)
 
 **ddio 是一个 Go 网络事件库，支持 TCP、UDP 和 Unix 域流式套接字。** 你可以让 ddio 读取数据，也可以只接收可读通知，用自己的 Reader 和协议解析器控制读取。
@@ -17,14 +17,14 @@
 [快速开始](#快速开始) · [连接与写入](#连接与写入) · [流式转发](#多段发送与流式转发) · [平台支持](#平台支持) · [容量实测](#容量实测) · [测试与文档](#测试与文档)
 
 > [!NOTE]
-> 本文对应 `feature/reactor-v1` 重构预览版。请按[接入说明](#接入-go-项目)安装指定提交。`v0.1.0` 使用旧接口，升级前请查看[迁移说明](docs/refactor.md#7-旧接口迁移)。
+> 本文对应 [v0.2.0 正式版](https://github.com/nyan233/ddio/tree/v0.2.0)。已有 Go 项目可直接按[接入说明](#接入-go-项目)安装。从 `v0.1.0` 升级前，请先查看[旧接口迁移说明](docs/refactor.md#7-旧接口迁移)。
 
 ## 快速开始
 
 使用 Go 1.19 或更高版本，从源码启动 [HTTP 示例](example/http-echo/)。请确保本机 8080 端口空闲。
 
 ```sh
-git clone --depth 1 --branch feature/reactor-v1 https://github.com/nyan233/ddio.git
+git clone --depth 1 --branch v0.2.0 https://github.com/nyan233/ddio.git
 cd ddio
 go run ./example/http-echo
 ```
@@ -50,10 +50,10 @@ go run ./example/http-proxy -listen 127.0.0.1:8081 -upstream 127.0.0.1:8080
 
 ## 接入 Go 项目
 
-下面的命令安装包含 Worker 模式的[预览版提交](https://github.com/nyan233/ddio/commit/3e760fcf33ffcd93541fb6dbfd9b313594378eae)。已有 Go 模块可以直接执行。在空目录试用时，先执行 `go mod init example.com/echo`。
+在已有 Go 模块的根目录执行以下命令，安装 ddio `v0.2.0` 正式版。如果在空目录试用，先执行 `go mod init example.com/echo`。
 
 ```sh
-go get github.com/nyan233/ddio@3e760fcf33ff
+go get github.com/nyan233/ddio@v0.2.0
 ```
 
 将以下代码保存为 `main.go`，执行 `go run .`。同一个 Engine 在本机的 9000 端口分别监听 TCP 和 UDP，两者共用一个回显函数。
