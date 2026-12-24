@@ -3,9 +3,91 @@ package ddio
 import (
 	"io"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 )
+
+// All writers share one TCP connection. Limit each writer to one outstanding
+// burst so a faster producer cannot turn the test into a queue overflow.
+func BenchmarkTCPStreamWrite(b *testing.B) {
+	const burst = 32
+	for _, mode := range []string{"send", "duplex"} {
+		b.Run(mode, func(b *testing.B) {
+			var payload [640]byte
+			total := int64(b.N) * burst * int64(len(payload))
+			opened := make(chan Conn, 1)
+			drained := make(chan struct{})
+			var read int64
+			var buf [64 << 10]byte
+			e := testEngine(b, EngineConfig{
+				MultiAddr: []string{"127.0.0.1:0"}, Reactors: 1,
+				Handler: Handler{
+					OnOpen: func(c Conn) { opened <- c },
+					OnRead: func(c Conn) {
+						n, _ := c.Read(buf[:])
+						read += int64(n)
+						if n > 0 && read == total {
+							close(drained)
+						}
+					},
+				},
+			})
+			peer := connect(b, e)
+			peer.SetDeadline(time.Now().Add(time.Minute))
+			c := receive(b, opened)
+			acks := make(chan struct{}, runtime.GOMAXPROCS(0))
+			done := make(chan error, 1)
+			go func() {
+				defer close(acks)
+				var batch [burst * len(payload)]byte
+				for i := 0; i < b.N; i++ {
+					if _, err := io.ReadFull(peer, batch[:]); err != nil {
+						done <- err
+						return
+					}
+					if mode == "duplex" {
+						if _, err := peer.Write(batch[:]); err != nil {
+							done <- err
+							return
+						}
+					}
+					acks <- struct{}{}
+				}
+				done <- nil
+			}()
+			b.SetBytes(burst * int64(len(payload)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			start := time.Now()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					for j := 0; j < burst; j++ {
+						if n, err := c.Write(payload[:]); n != len(payload) || err != nil {
+							b.Error(n, err)
+							peer.Close()
+							return
+						}
+					}
+					if _, ok := <-acks; !ok {
+						return
+					}
+				}
+			})
+			if err := <-done; err != nil {
+				b.Fatal(err)
+			}
+			if mode == "duplex" {
+				receive(b, drained)
+			}
+			elapsed := time.Since(start)
+			b.StopTimer()
+			writes := float64(b.N) * burst
+			b.ReportMetric(float64(elapsed.Nanoseconds())/writes, "ns/write")
+			b.ReportMetric(float64(e.Stats().BufferedWrites)/writes, "queued/write")
+		})
+	}
+}
 
 // One outstanding 64-byte request. Receive waits on a local channel, echo
 // waits on TCP, and backlog forces multiple write wakeups to a slow peer.

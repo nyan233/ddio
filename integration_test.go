@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-func testEngine(t *testing.T, cfg EngineConfig) *Engine {
+func testEngine(t testing.TB, cfg EngineConfig) *Engine {
 	t.Helper()
 	if cfg.Reactors == 0 {
 		cfg.Reactors = 2
@@ -29,7 +29,7 @@ func testEngine(t *testing.T, cfg EngineConfig) *Engine {
 	return e
 }
 
-func connect(t *testing.T, e *Engine) net.Conn {
+func connect(t testing.TB, e *Engine) net.Conn {
 	t.Helper()
 	c, err := net.DialTimeout("tcp", e.Addrs()[0].String(), 2*time.Second)
 	if err != nil {
@@ -40,7 +40,7 @@ func connect(t *testing.T, e *Engine) net.Conn {
 	return c
 }
 
-func receive[T any](t *testing.T, ch <-chan T) T {
+func receive[T any](t testing.TB, ch <-chan T) T {
 	t.Helper()
 	select {
 	case v := <-ch:

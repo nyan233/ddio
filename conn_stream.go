@@ -16,6 +16,7 @@ type streamConn struct {
 	head, tail                      *segment
 	drain                           func(Conn)
 	pending                         int
+	writeWaiters                    atomic.Int32
 	watching, inFlight, readChanged bool
 	readPaused                      atomic.Bool
 }

@@ -12,15 +12,14 @@ import (
 const (
 	writeAttempts = 4
 	maxVectors    = 16
+	writeBatch    = 16 << 10
 	flushBudget   = 256 << 10
 )
 
 // Write accepts p in FIFO order. Only bytes from p count toward the result.
 // The caller may reuse p immediately, even when the socket is backlogged.
 func (c *streamConn) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	defer c.unlockAndNotify()
-	return c.writeLocked(buffers{part: p}, len(p))
+	return c.write(buffers{part: p}, len(p))
 }
 
 // buffers walks a vector without changing the caller's slice headers.
@@ -41,8 +40,7 @@ func (b *buffers) advance(n int) {
 	b.part = b.part[n:]
 }
 
-// SendMsg gathers nonempty parts directly into a vectored socket write.
-// Only the unsent suffix is copied into the connection's queue.
+// SendMsg submits all nonempty parts as one ordered write.
 func (c *streamConn) SendMsg(parts ...[]byte) (int, error) {
 	total := 0
 	for _, p := range parts {
@@ -53,12 +51,18 @@ func (c *streamConn) SendMsg(parts ...[]byte) (int, error) {
 	}
 	b := buffers{rest: parts}
 	b.advance(0)
-	c.mu.Lock()
-	defer c.unlockAndNotify()
-	return c.writeLocked(b, total)
+	return c.write(b, total)
 }
 
-func (c *streamConn) writeLocked(b buffers, total int) (int, error) {
+func (c *streamConn) write(b buffers, total int) (int, error) {
+	// Count only contending writers. Reads, deadlines and other users of
+	// mu cannot flush a batch on behalf of the next writer.
+	if !c.mu.TryLock() {
+		c.writeWaiters.Add(1)
+		c.mu.Lock()
+		c.writeWaiters.Add(-1)
+	}
+	defer c.unlockAndNotify()
 	if c.isClosing() {
 		return 0, ErrConnClosed
 	}
@@ -69,6 +73,15 @@ func (c *streamConn) writeLocked(b buffers, total int) (int, error) {
 	var sent int
 	var err error
 	if !c.inFlight {
+		// Let the last writer or a full batch send the entire prefix. Always
+		// arm the normal reactor flush too, even if the next writer stalls.
+		// If buffering would hit a limit, try the socket before failing.
+		if c.writeWaiters.Load() > 0 && total < writeBatch-c.pending &&
+			total < c.r.e.cfg.MaxWriteBufferSize-c.pending {
+			if c.appendLocked(b, total) == nil {
+				return c.finishWrite(hadData, total, 0, nil)
+			}
+		}
 		sent, err = c.sendLocked(&b, 0)
 	}
 	if err == nil && total-sent >= c.r.e.cfg.MaxWriteBufferSize-c.pending {

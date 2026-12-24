@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // The only substitute is the OS send operation. Exercise the public Write
@@ -114,6 +116,94 @@ func TestWriteBufferGrowth(t *testing.T) {
 	if s := e.Stats(); s.QueuedBytes != 0 || s.InUseBytes != 0 {
 		t.Fatal(s)
 	}
+}
+
+func TestConcurrentWriteBatch(t *testing.T) {
+	c, k, _ := scriptedConn(t, 1024)
+	const writers = 8
+	done := make(chan error, writers)
+	c.mu.Lock()
+	for i := 0; i < writers; i++ {
+		go func() {
+			_, err := c.Write([]byte("abc"))
+			done <- err
+		}()
+	}
+	// Force a burst without relying on how long a real syscall takes.
+	deadline := time.Now().Add(5 * time.Second)
+	for c.writeWaiters.Load() != writers && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+	c.mu.Unlock()
+	for i := 0; i < writers; i++ {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	if c.writeWaiters.Load() != 0 || k.calls != 1 || !bytes.Equal(k.Bytes(), bytes.Repeat([]byte("abc"), writers)) {
+		t.Fatal("expected one send from the last writer", k.calls, k.String())
+	}
+}
+
+func TestContendedStreamWrites(t *testing.T) {
+	c, k, e := scriptedConn(t, 1024)
+	// Keep the reactor idle and model one more writer waiting for the lock.
+	c.update = synced
+	c.r.inbox = []connCommand{{}}
+	c.writeWaiters.Store(1)
+	first, second := []byte("one"), []byte("two")
+	if n, err := c.Write(first); n != 3 || err != nil {
+		t.Fatal(n, err)
+	}
+	if n, err := c.SendMsg(second[:1], nil, second[1:]); n != 3 || err != nil {
+		t.Fatal(n, err)
+	}
+	first[0], second[0] = '!', '!'
+	if k.calls != 0 || e.Stats().QueuedBytes != 6 || len(c.r.inbox) != 2 || c.r.inbox[1].update != c.base() {
+		t.Fatal("expected a single reactor update for the batch", k.calls, e.Stats())
+	}
+	// The last writer tries the whole prefix. A short send must retain the
+	// remainder of the batch ahead of the last writer's bytes.
+	c.writeWaiters.Store(0)
+	k.steps = []int{4, -1}
+	if n, err := c.Write([]byte("!")); n != 1 || err != nil || k.String() != "onet" {
+		t.Fatal(n, err, k.String())
+	}
+	c.flush()
+	if k.String() != "onetwo!" || e.Stats().InUseBytes != 0 {
+		t.Fatal(k.String(), e.Stats())
+	}
+}
+
+func TestContendedWriteFallback(t *testing.T) {
+	t.Run("batch full", func(t *testing.T) {
+		c, k, _ := scriptedConn(t, 2*writeBatch)
+		c.writeWaiters.Store(1)
+		if _, err := c.Write(make([]byte, writeBatch-1)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Write([]byte("!")); err != nil || k.calls != 1 || k.Len() != writeBatch {
+			t.Fatal(err, k.calls, k.Len())
+		}
+	})
+	t.Run("limit", func(t *testing.T) {
+		c, k, _ := scriptedConn(t, 4)
+		c.writeWaiters.Store(1)
+		if _, err := c.Write([]byte("ab")); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := c.Write([]byte("cd")); n != 2 || err != nil || k.calls != 1 || k.String() != "abcd" {
+			t.Fatal(n, err, k.calls, k.String())
+		}
+	})
+	t.Run("pool full", func(t *testing.T) {
+		c, k, e := scriptedConn(t, 1024)
+		e.pool.limit = 0
+		c.writeWaiters.Store(1)
+		if n, err := c.Write([]byte("ok")); n != 2 || err != nil || k.String() != "ok" {
+			t.Fatal(n, err, k.String())
+		}
+	})
 }
 
 // Isolate the cost of queuing a burst behind a blocked socket and freeing

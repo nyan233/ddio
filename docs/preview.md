@@ -145,6 +145,32 @@ go run ./example/capacity -connect 127.0.0.1:19001,127.0.0.1:19002 -connections 
 
 这是短时回环试验，写队列的压力由独立慢读测试覆盖。分配多个客户端进程时，要把连接总数和每秒活跃总数分别分摊到各进程。
 
+## 单连接并发写入
+
+同一 TCP 或 Unix 流上有其他写入者等待时，`Write` 和 `SendMsg` 可以把小包合并到写队列。
+最后一个写入者或使积压达到 16 KiB 的写入者会尝试发送，Reactor 也会按正常的非空队列处理。
+没有等待者时仍走直接发送路径。`Read` 不需要等待写锁。
+
+[BenchmarkTCPStreamWrite](../handler_bench_test.go) 使用一条 TCP 回环连接和一个 Reactor。
+每个操作连续写 32 次，每次 640 字节。对端每收齐一批就确认一次，双向模式下还要回写整批，
+等 `OnRead` 接收完全部回显才结束计时。`ns/write` 是总耗时除以写入次数，`queued/write` 是进入写队列的比例。
+
+2026-12-24，Intel Core i7-14700KF，WSL2 Linux amd64，Go 1.24.6。两个版本使用同一份基准文件和测试辅助函数。
+8 个写入者每轮共写 208,000 次。下表取三轮中位数。
+
+| 模式 | v0.2.0 ns/write | v0.2.1 ns/write | v0.2.1 入队比例 |
+| --- | ---: | ---: | ---: |
+| 单向发送 | 2,062 | 300 | 95.8% |
+| 双向收发 | 3,246 | 431 | 95.5% |
+
+另用单个写入者交替测试两个版本，每轮 8,000 批，取五轮中位数。单向发送从 1,258 变为 1,245 ns/write，
+双向收发从 4,334 变为 4,164 ns/write。单写入者没有触发合并，这两项差异在多轮波动范围内。
+
+```sh
+GOMAXPROCS=8 taskset -c 0-7 go test -run '^$' -bench '^BenchmarkTCPStreamWrite$' -benchmem -benchtime=6500x -count=3 .
+GOMAXPROCS=1 taskset -c 0-7 go test -run '^$' -bench '^BenchmarkTCPStreamWrite$' -benchmem -benchtime=8000x -count=5 .
+```
+
 ## 内存池微基准
 
 [BenchmarkPoolFIFO](../pool_test.go) 使用引擎写队列的两级池。Windows 11 amd64，Intel Core i7-14700KF，Go 1.22.0。单个 goroutine 以 FIFO 顺序借还 4 KiB 块，预填 87.5%，每个用例 150 ms 自动校准，5 轮取中位数。上限为 1,024 和 8,192 块时分别为 35.95 和 35.12 ns/op，均为 0 B/op、0 allocs/op。结果只反映该负载下的块借还开销，不含消息拷贝和网络收发。

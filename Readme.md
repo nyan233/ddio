@@ -12,19 +12,19 @@
 | 已有 Reader，需要控制每次读多少 | [`OnRead`](#自定义读取) | Reactor 通知应用，应用调用 `c.Read` 或 `ReadFrom` |
 | 在 `OnData` 中执行耗时业务 | [`OnData` + `HandlerWorkers > 0`](#worker-模式) | 固定的 Worker 读取并串行处理同一连接的数据 |
 
-每条连接固定在一个 Reactor 上。业务 goroutine 可以在读回调返回后写响应。流式连接优先直写，只有未发完的部分才进入分段写队列。
+每条连接固定在一个 Reactor 上。业务 goroutine 可以在读回调返回后写响应。流式连接优先直写，多个 goroutine 竞争同一条连接时会合并小包发送。
 
 [快速开始](#快速开始) · [连接与写入](#连接与写入) · [流式转发](#多段发送与流式转发) · [平台支持](#平台支持) · [容量实测](#容量实测) · [测试与文档](#测试与文档)
 
 > [!NOTE]
-> 本文对应 [v0.2.0 正式版](https://github.com/nyan233/ddio/tree/v0.2.0)。已有 Go 项目可直接按[接入说明](#接入-go-项目)安装。从 `v0.1.0` 升级前，请先查看[旧接口迁移说明](docs/refactor.md#7-旧接口迁移)。
+> 本文对应 [v0.2.1 正式版](https://github.com/nyan233/ddio/tree/v0.2.1)。已有 Go 项目可直接按[接入说明](#接入-go-项目)安装。从 `v0.1.0` 升级前，请先查看[旧接口迁移说明](docs/refactor.md#7-旧接口迁移)。
 
 ## 快速开始
 
 使用 Go 1.19 或更高版本，从源码启动 [HTTP 示例](example/http-echo/)。请确保本机 8080 端口空闲。
 
 ```sh
-git clone --depth 1 --branch v0.2.0 https://github.com/nyan233/ddio.git
+git clone --depth 1 --branch v0.2.1 https://github.com/nyan233/ddio.git
 cd ddio
 go run ./example/http-echo
 ```
@@ -50,10 +50,10 @@ go run ./example/http-proxy -listen 127.0.0.1:8081 -upstream 127.0.0.1:8080
 
 ## 接入 Go 项目
 
-在已有 Go 模块的根目录执行以下命令，安装 ddio `v0.2.0` 正式版。如果在空目录试用，先执行 `go mod init example.com/echo`。
+在已有 Go 模块的根目录执行以下命令，安装 ddio `v0.2.1` 正式版。如果在空目录试用，先执行 `go mod init example.com/echo`。
 
 ```sh
-go get github.com/nyan233/ddio@v0.2.0
+go get github.com/nyan233/ddio@v0.2.1
 ```
 
 将以下代码保存为 `main.go`，执行 `go run .`。同一个 Engine 在本机的 9000 端口分别监听 TCP 和 UDP，两者共用一个回显函数。
@@ -181,12 +181,16 @@ Engine 默认创建 `runtime.GOMAXPROCS(0)` 个 Reactor，按轮询顺序分配�
 
 TCP 和 Unix 流按写入顺序发送。每次 `Write` 最多尝试发送 4 次，旧数据排在新数据前面。写入成功表示 ddio 已接收数据，调用方可以复用输入。立即关闭连接会丢弃尚未发出的数据。
 
+没有其他写入者排队时，`Write` 和 `SendMsg` 直接尝试发送。同一连接上还有写入者在等锁时，ddio 会将小包复制到已有的写队列。最后一个写入者或使积压达到 16 KiB 的写入者会尝试合并发送。Reactor 也会接手续写，无需等待下一次调用或定时器。若入队会触及单连接上限，或池空间不足，会先尝试发送。合并入队计入 `Stats.BufferedWrites`。
+
 ```mermaid
 flowchart LR
-    W["Write / SendMsg"] --> T["按顺序发送"]
+    W["Write / SendMsg"] --> B{"有写入者等待且小包可合并？"}
+    B -->|是| A["复制入队"] --> R["Reactor 续写"]
+    B -->|否| T["按顺序发送"]
     T -->|全部发出| D["直接返回"]
     T -->|仍有剩余| L{"达到积压上限？"}
-    L -->|否| Q["剩余字节入队"] --> R["Reactor 续写"]
+    L -->|否| Q["剩余字节入队"] --> R
     L -->|是| C["关闭连接"]
 ```
 
@@ -240,6 +244,7 @@ flowchart LR
 
 - **大量长连接**可按[本地 TCP C1M 步骤](example/capacity/README.md)复现固定活跃集和轮换活跃集。GitHub CI 只验证根模块的正确性。
 - **单连接收发**可用 [TCP 回环基准](docs/preview.md#worker-模式验证)比较本地回调和 Worker 模式下的读取、回显与写积压。
+- **并发写同一条连接**可用[单连接并发写入基准](docs/preview.md#单连接并发写入)比较单向发送与双向收发的吞吐和入队比例。
 
 ## 测试与文档
 
@@ -248,7 +253,7 @@ flowchart LR
 ```sh
 go test ./...
 go test -race ./...
-go test -run '^$' -bench '^(BenchmarkPoolFIFO|BenchmarkTCPHandler|BenchmarkUDPReceivePerPacket)$' -benchmem .
+go test -run '^$' -bench '^(BenchmarkPoolFIFO|BenchmarkTCPHandler|BenchmarkTCPStreamWrite|BenchmarkUDPReceivePerPacket)$' -benchmem .
 ```
 
 [接口定义](interface.go) · [配置与默认值](config.go) · [Reactor 设计](docs/refactor.md) · [CI 配置](.github/workflows/ci.yml) · [带 pprof 的示例](example/http-echo-pprof/)
