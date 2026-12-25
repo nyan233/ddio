@@ -6,6 +6,7 @@ import (
 	stdhttp "net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/nyan233/ddio"
 )
@@ -21,6 +22,17 @@ type responseWriter struct {
 	hex                                     [24]byte
 }
 
+var responseBuffers = sync.Pool{New: func() any {
+	return bytes.NewBuffer(make([]byte, 0, 1024))
+}}
+
+func putResponseBuffer(buf *bytes.Buffer) {
+	if buf.Cap() <= 4<<10 {
+		buf.Reset()
+		responseBuffers.Put(buf)
+	}
+}
+
 func (w *responseWriter) Header() stdhttp.Header {
 	if w.header == nil {
 		w.header = make(stdhttp.Header)
@@ -32,12 +44,14 @@ func (w *responseWriter) WriteHeader(code int) {
 	if w.committed || w.err != nil {
 		return
 	}
-	if header := w.encodeHeader(code); w.err == nil {
-		_, w.err = w.conn.Write(header)
+	header := w.encodeHeader(code)
+	if w.err == nil {
+		_, w.err = w.conn.Write(header.Bytes())
 	}
+	putResponseBuffer(header)
 }
 
-func (w *responseWriter) encodeHeader(code int) []byte {
+func (w *responseWriter) encodeHeader(code int) *bytes.Buffer {
 	if code < 100 || code > 599 || code == 101 {
 		panic("ddio/http: unsupported status code")
 	}
@@ -58,10 +72,9 @@ func (w *responseWriter) encodeHeader(code int) []byte {
 		if v := h.Get("Content-Length"); v != "" {
 			if n, ok := number([]byte(v), 10); ok {
 				w.left = n
-			}
-			h.Del("Content-Length")
-			if w.left >= 0 {
-				h.Set("Content-Length", v)
+				h["Content-Length"] = h["Content-Length"][:1]
+			} else {
+				h.Del("Content-Length")
 			}
 		}
 		w.chunked = !w.noBody && !w.head && w.left < 0
@@ -69,18 +82,19 @@ func (w *responseWriter) encodeHeader(code int) []byte {
 			h.Set("Transfer-Encoding", "chunked")
 		}
 	}
-	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "HTTP/1.1 %d %s\r\n", code, stdhttp.StatusText(code))
-	if err := h.Write(&buf); err != nil {
-		w.err = err
-		return nil
+	buf := responseBuffers.Get().(*bytes.Buffer)
+	if code == stdhttp.StatusOK {
+		buf.WriteString("HTTP/1.1 200 OK\r\n")
+	} else {
+		fmt.Fprintf(buf, "HTTP/1.1 %d %s\r\n", code, stdhttp.StatusText(code))
 	}
+	w.err = h.Write(buf)
 	buf.WriteString("\r\n")
-	return buf.Bytes()
+	return buf
 }
 
 func (w *responseWriter) Write(b []byte) (int, error) {
-	var header []byte
+	var header *bytes.Buffer
 	if !w.committed && w.err == nil {
 		if len(b) > 0 && w.header.Get("Content-Type") == "" {
 			w.Header().Set("Content-Type", stdhttp.DetectContentType(b))
@@ -88,33 +102,45 @@ func (w *responseWriter) Write(b []byte) (int, error) {
 		// An implicit 200 and its first payload are ready at the same time.
 		// Submit them together without delaying explicit WriteHeader or Flush.
 		header = w.encodeHeader(200)
-		if w.err == nil && (len(b) == 0 || w.head || w.left >= 0 && int64(len(b)) > w.left) {
-			_, w.err = w.conn.Write(header)
-		}
+		defer putResponseBuffer(header)
+	}
+	skipBody := len(b) == 0 || w.head
+	tooLong := w.left >= 0 && int64(len(b)) > w.left
+	if header != nil && w.err == nil && (skipBody || tooLong) {
+		_, w.err = w.conn.Write(header.Bytes())
 	}
 	if w.err != nil {
 		return 0, w.err
 	}
-	if len(b) == 0 || w.head {
+	if skipBody {
 		return len(b), nil
 	}
 	if w.noBody {
 		return 0, stdhttp.ErrBodyNotAllowed
 	}
+	if tooLong {
+		return 0, stdhttp.ErrContentLength
+	}
 	if w.left >= 0 {
-		if int64(len(b)) > w.left {
-			return 0, stdhttp.ErrContentLength
-		}
 		w.left -= int64(len(b))
 	}
-	if w.chunked {
+	switch {
+	case w.chunked:
 		prefix := strconv.AppendUint(w.hex[:0], uint64(len(b)), 16)
 		prefix = append(prefix, crlf...)
-		_, w.err = w.conn.SendMsg(header, prefix, b, crlf)
-	} else if header != nil {
-		_, w.err = w.conn.SendMsg(header, b)
-	} else {
+		if header != nil {
+			header.Write(prefix)
+			prefix = header.Bytes()
+		}
+		_, w.err = w.conn.SendMsg(prefix, b, crlf)
+	case header == nil:
 		_, w.err = w.conn.Write(b)
+	case len(b) <= header.Cap()-header.Len():
+		// A small copy avoids setting up a vector for a short response.
+		header.Write(b)
+		_, w.err = w.conn.Write(header.Bytes())
+	default:
+		_, w.err = w.conn.SendMsg(header.Bytes(), b)
 	}
 	if w.err != nil {
 		return 0, w.err

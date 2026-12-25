@@ -85,3 +85,31 @@ func TestResponseWriteError(t *testing.T) {
 		t.Fatalf("retried a failed write %d times", s.writes)
 	}
 }
+
+func TestResponseVectorAndExplicitHeaders(t *testing.T) {
+	data := bytes.Repeat([]byte("z"), 8192)
+	for _, explicit := range []bool{false, true} {
+		s := new(recordingStream)
+		w := responseWriter{conn: s}
+		w.Header().Add("Content-Length", "8192")
+		w.Header().Add("Content-Length", "3")
+		if explicit {
+			w.WriteHeader(201)
+			w.Flush()
+			if s.writes != 1 || !bytes.HasPrefix(s.out.Bytes(), []byte("HTTP/1.1 201 Created\r\n")) {
+				t.Fatal("explicit status did not flush immediately")
+			}
+		}
+		if n, err := w.Write(data); err != nil || n != len(data) {
+			t.Fatalf("write = %d, %v", n, err)
+		}
+		w.finish()
+		head, body, ok := bytes.Cut(s.out.Bytes(), []byte("\r\n\r\n"))
+		if !ok || bytes.Count(head, []byte("Content-Length:")) != 1 || !bytes.Equal(body, data) || w.left != 0 {
+			t.Fatalf("unexpected framing: %q, body bytes %d", head, len(body))
+		}
+		if (!explicit && s.writes != 1) || (explicit && s.writes != 2) {
+			t.Fatalf("explicit=%t, submissions=%d", explicit, s.writes)
+		}
+	}
+}

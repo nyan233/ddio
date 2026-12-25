@@ -11,6 +11,33 @@ import (
 	"time"
 )
 
+// Include header construction and submission, excluding socket I/O.
+func BenchmarkResponseWriter(b *testing.B) {
+	for _, size := range []int{256, 8192} {
+		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
+			data := bytes.Repeat([]byte{'a'}, size)
+			length := fmt.Sprint(size)
+			s := new(recordingStream)
+			s.out.Grow(len(data) + 256)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				s.out.Reset()
+				w := responseWriter{conn: s}
+				w.Header().Set("X-Request-ID", "00112233445566778899aabbccddeeff")
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", length)
+				if _, err := w.Write(data); err != nil {
+					b.Fatal(err)
+				}
+				w.finish()
+			}
+			b.ReportMetric(float64(s.writes)/float64(b.N), "submits/op")
+		})
+	}
+}
+
 // Run the origin, server and load generator on loopback. The throughput
 // metric counts only response payloads. All three share the same CPU budget.
 func BenchmarkReverseProxy(b *testing.B) {
