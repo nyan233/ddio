@@ -32,6 +32,12 @@ func (w *responseWriter) WriteHeader(code int) {
 	if w.committed || w.err != nil {
 		return
 	}
+	if header := w.encodeHeader(code); w.err == nil {
+		_, w.err = w.conn.Write(header)
+	}
+}
+
+func (w *responseWriter) encodeHeader(code int) []byte {
 	if code < 100 || code > 599 || code == 101 {
 		panic("ddio/http: unsupported status code")
 	}
@@ -67,18 +73,24 @@ func (w *responseWriter) WriteHeader(code int) {
 	fmt.Fprintf(&buf, "HTTP/1.1 %d %s\r\n", code, stdhttp.StatusText(code))
 	if err := h.Write(&buf); err != nil {
 		w.err = err
-		return
+		return nil
 	}
 	buf.WriteString("\r\n")
-	_, w.err = w.conn.Write(buf.Bytes())
+	return buf.Bytes()
 }
 
 func (w *responseWriter) Write(b []byte) (int, error) {
-	if !w.committed {
+	var header []byte
+	if !w.committed && w.err == nil {
 		if len(b) > 0 && w.header.Get("Content-Type") == "" {
 			w.Header().Set("Content-Type", stdhttp.DetectContentType(b))
 		}
-		w.WriteHeader(200)
+		// An implicit 200 and its first payload are ready at the same time.
+		// Submit them together without delaying explicit WriteHeader or Flush.
+		header = w.encodeHeader(200)
+		if w.err == nil && (len(b) == 0 || w.head || w.left >= 0 && int64(len(b)) > w.left) {
+			_, w.err = w.conn.Write(header)
+		}
 	}
 	if w.err != nil {
 		return 0, w.err
@@ -98,7 +110,9 @@ func (w *responseWriter) Write(b []byte) (int, error) {
 	if w.chunked {
 		prefix := strconv.AppendUint(w.hex[:0], uint64(len(b)), 16)
 		prefix = append(prefix, crlf...)
-		_, w.err = w.conn.SendMsg(prefix, b, crlf)
+		_, w.err = w.conn.SendMsg(header, prefix, b, crlf)
+	} else if header != nil {
+		_, w.err = w.conn.SendMsg(header, b)
 	} else {
 		_, w.err = w.conn.Write(b)
 	}
