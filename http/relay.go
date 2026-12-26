@@ -184,10 +184,7 @@ func (s *client) request(w *work, data []byte) {
 	}
 	x := s.x
 	if x.local != nil {
-		if err := s.readBody(w, data); err != nil {
-			// A local handler may already have written a response.
-			s.fail(nil)
-		}
+		s.readBody(w, data)
 		return
 	}
 	if x.req.started {

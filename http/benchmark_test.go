@@ -12,26 +12,25 @@ import (
 )
 
 // Include header construction and submission, excluding socket I/O.
-func BenchmarkResponseWriter(b *testing.B) {
+func BenchmarkReply(b *testing.B) {
 	for _, size := range []int{256, 8192} {
 		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
 			data := bytes.Repeat([]byte{'a'}, size)
-			length := fmt.Sprint(size)
 			s := new(recordingStream)
+			cl := &client{conn: s}
 			s.out.Grow(len(data) + 256)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				s.out.Reset()
-				w := responseWriter{conn: s}
-				w.Header().Set("X-Request-ID", "00112233445566778899aabbccddeeff")
-				w.Header().Set("Cache-Control", "no-store")
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("Content-Length", length)
-				if _, err := w.Write(data); err != nil {
+				c := contexts.Get().(*Ctx)
+				c.client = cl
+				c.AddHeader("X-Request-ID", []byte("00112233445566778899aabbccddeeff"))
+				c.AddHeader("Cache-Control", []byte("no-store"))
+				if err := c.Reply(200, "application/json", data); err != nil {
 					b.Fatal(err)
 				}
-				w.finish()
+				putCtx(c)
 			}
 			b.ReportMetric(float64(s.writes)/float64(b.N), "submits/op")
 		})

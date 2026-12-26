@@ -1,167 +1,141 @@
 package http
 
 import (
-	"bytes"
-	"fmt"
+	"errors"
+	"io"
 	stdhttp "net/http"
 	"strconv"
-	"strings"
-	"sync"
-
-	"github.com/nyan233/ddio"
 )
 
-// Local handlers write directly into the stream FIFO. A response with
-// unknown length uses chunked framing so a handler can flush incrementally.
-type responseWriter struct {
-	conn                                    ddio.StreamConn
-	header                                  stdhttp.Header
-	head, close, committed, chunked, noBody bool
-	left                                    int64
-	err                                     error
-	hex                                     [24]byte
+var (
+	// ErrResponseSent means a final response was already submitted.
+	ErrResponseSent = errors.New("ddio/http: response already sent")
+	// ErrInvalidResponse indicates an invalid field, status or body.
+	ErrInvalidResponse = errors.New("ddio/http: invalid response")
+)
+
+type response struct {
+	fields, head  []byte
+	parts         [3][]byte // reuse the SendMsg vector across pooled responses
+	sent, chunked bool
+	err           error
 }
 
-var responseBuffers = sync.Pool{New: func() any {
-	return bytes.NewBuffer(make([]byte, 0, 1024))
-}}
-
-func putResponseBuffer(buf *bytes.Buffer) {
-	if buf.Cap() <= 4<<10 {
-		buf.Reset()
-		responseBuffers.Put(buf)
+// AddHeader appends a response field, copying value. Repeated names are
+// allowed. Reply and Stream control content type, framing and connection state.
+func (c *Ctx) AddHeader(name string, value []byte) error {
+	if c.sent {
+		return ErrResponseSent
 	}
+	key := []byte(name)
+	if !token(key) || !validValue(value) || hopField(key) ||
+		equal(key, "Connection") || equal(key, "Transfer-Encoding") ||
+		equal(key, "Content-Length") || equal(key, "Content-Type") {
+		return ErrInvalidResponse
+	}
+	c.fields = append(c.fields, name...)
+	c.fields = append(c.fields, ": "...)
+	c.fields = append(c.fields, value...)
+	c.fields = append(c.fields, crlf...)
+	return nil
 }
 
-func (w *responseWriter) Header() stdhttp.Header {
-	if w.header == nil {
-		w.header = make(stdhttp.Header)
-	}
-	return w.header
+// Reply submits one final response including Content-Length. body may be
+// c.Body() and can be reused as soon as Reply returns. An empty contentType
+// omits that field. HEAD advertises the corresponding length without a body.
+func (c *Ctx) Reply(status int, contentType string, body []byte) error {
+	return c.send(status, contentType, body, false)
 }
 
-func (w *responseWriter) WriteHeader(code int) {
-	if w.committed || w.err != nil {
-		return
+// Stream submits a header immediately and returns a writer for incremental
+// output. Each nonempty Write submits one chunk. Returning from the handler
+// ends the stream. The writer is valid only within the handler.
+func (c *Ctx) Stream(status int, contentType string) (io.Writer, error) {
+	if err := c.send(status, contentType, nil, true); err != nil {
+		return nil, err
 	}
-	header := w.encodeHeader(code)
-	if w.err == nil {
-		_, w.err = w.conn.Write(header.Bytes())
-	}
-	putResponseBuffer(header)
+	return chunkWriter{c}, nil
 }
 
-func (w *responseWriter) encodeHeader(code int) *bytes.Buffer {
-	if code < 100 || code > 599 || code == 101 {
-		panic("ddio/http: unsupported status code")
+func (c *Ctx) send(status int, contentType string, body []byte, stream bool) error {
+	if c.sent {
+		return ErrResponseSent
 	}
-	h := w.Header()
-	w.committed = code >= 200
-	w.noBody = code < 200 || code == 204 || code == 304
-	w.left = -1
-	if w.committed {
-		w.close = w.close || strings.EqualFold(h.Get("Connection"), "close")
-		h.Del("Transfer-Encoding")
-		h.Del("Connection")
-		if w.close {
-			h.Set("Connection", "close")
-		}
-		if code == 204 {
-			h.Del("Content-Length")
-		}
-		if v := h.Get("Content-Length"); v != "" {
-			if n, ok := number([]byte(v), 10); ok {
-				w.left = n
-				h["Content-Length"] = h["Content-Length"][:1]
-			} else {
-				h.Del("Content-Length")
-			}
-		}
-		w.chunked = !w.noBody && !w.head && w.left < 0
-		if w.chunked {
-			h.Set("Transfer-Encoding", "chunked")
-		}
+	noBody := status == 204 || status == 304
+	if status < 200 || status > 599 || !validValue([]byte(contentType)) ||
+		((noBody || status == 205) && (len(body) != 0 || stream)) {
+		return ErrInvalidResponse
 	}
-	buf := responseBuffers.Get().(*bytes.Buffer)
-	if code == stdhttp.StatusOK {
-		buf.WriteString("HTTP/1.1 200 OK\r\n")
+	s := c.client
+	// While an upload is still streaming, a parser failure and the first
+	// application response must not both send a final status line.
+	if c.stream != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.x == nil || s.x.local != c {
+			return io.ErrClosedPipe
+		}
+		s.x.final = true
+	}
+	c.sent = true
+	headOnly := string(c.Method()) == "HEAD"
+	c.chunked = stream && !headOnly
+	h := c.head[:0]
+	if status == 200 {
+		h = append(h, "HTTP/1.1 200 OK\r\n"...)
 	} else {
-		fmt.Fprintf(buf, "HTTP/1.1 %d %s\r\n", code, stdhttp.StatusText(code))
+		h = append(h, "HTTP/1.1 "...)
+		h = strconv.AppendInt(h, int64(status), 10)
+		h = append(h, ' ')
+		h = append(h, stdhttp.StatusText(status)...)
+		h = append(h, crlf...)
 	}
-	w.err = h.Write(buf)
-	buf.WriteString("\r\n")
-	return buf
-}
-
-func (w *responseWriter) Write(b []byte) (int, error) {
-	var header *bytes.Buffer
-	if !w.committed && w.err == nil {
-		if len(b) > 0 && w.header.Get("Content-Type") == "" {
-			w.Header().Set("Content-Type", stdhttp.DetectContentType(b))
-		}
-		// An implicit 200 and its first payload are ready at the same time.
-		// Submit them together without delaying explicit WriteHeader or Flush.
-		header = w.encodeHeader(200)
-		defer putResponseBuffer(header)
+	h = append(h, c.fields...)
+	if contentType != "" {
+		h = append(h, "Content-Type: "...)
+		h = append(h, contentType...)
+		h = append(h, crlf...)
 	}
-	skipBody := len(b) == 0 || w.head
-	tooLong := w.left >= 0 && int64(len(b)) > w.left
-	if header != nil && w.err == nil && (skipBody || tooLong) {
-		_, w.err = w.conn.Write(header.Bytes())
-	}
-	if w.err != nil {
-		return 0, w.err
-	}
-	if skipBody {
-		return len(b), nil
-	}
-	if w.noBody {
-		return 0, stdhttp.ErrBodyNotAllowed
-	}
-	if tooLong {
-		return 0, stdhttp.ErrContentLength
-	}
-	if w.left >= 0 {
-		w.left -= int64(len(b))
+	if c.header.Close {
+		h = append(h, "Connection: close\r\n"...)
 	}
 	switch {
-	case w.chunked:
-		prefix := strconv.AppendUint(w.hex[:0], uint64(len(b)), 16)
-		prefix = append(prefix, crlf...)
-		if header != nil {
-			header.Write(prefix)
-			prefix = header.Bytes()
-		}
-		_, w.err = w.conn.SendMsg(prefix, b, crlf)
-	case header == nil:
-		_, w.err = w.conn.Write(b)
-	case len(b) <= header.Cap()-header.Len():
-		// A small copy avoids setting up a vector for a short response.
-		header.Write(b)
-		_, w.err = w.conn.Write(header.Bytes())
-	default:
-		_, w.err = w.conn.SendMsg(header.Bytes(), b)
+	case c.chunked:
+		h = append(h, "Transfer-Encoding: chunked\r\n"...)
+	case !noBody && !stream:
+		h = append(h, "Content-Length: "...)
+		h = strconv.AppendInt(h, int64(len(body)), 10)
+		h = append(h, crlf...)
 	}
-	if w.err != nil {
-		return 0, w.err
+	c.head = append(h, crlf...)
+	if headOnly || len(body) == 0 {
+		_, c.err = s.conn.Write(c.head)
+	} else {
+		c.parts[0], c.parts[1] = c.head, body
+		_, c.err = s.conn.SendMsg(c.parts[:2]...)
+		c.parts[1] = nil
 	}
-	return len(b), nil
+	return c.err
 }
 
-// Flush commits the header. Writes are submitted to ddio immediately.
-func (w *responseWriter) Flush() { w.WriteHeader(200) }
+type chunkWriter struct{ c *Ctx }
 
-func (w *responseWriter) finish() {
-	if !w.committed {
-		if w.header.Get("Content-Length") == "" {
-			w.Header().Set("Content-Length", "0")
-		}
-		w.WriteHeader(200)
+func (w chunkWriter) Write(p []byte) (int, error) {
+	c := w.c
+	if c.err != nil {
+		return 0, c.err
 	}
-	if w.err == nil && w.chunked {
-		_, w.err = w.conn.Write(chunkEnd)
+	if len(p) == 0 || !c.chunked {
+		return len(p), nil
 	}
-	if !w.head && !w.noBody && w.left > 0 {
-		w.close = true
+	// The header has been submitted and its storage can now be reused.
+	prefix := strconv.AppendUint(c.head[:0], uint64(len(p)), 16)
+	prefix = append(prefix, crlf...)
+	c.parts[0], c.parts[1], c.parts[2] = prefix, p, crlf
+	_, c.err = c.client.conn.SendMsg(c.parts[:]...)
+	c.parts[1] = nil
+	if c.err != nil {
+		return 0, c.err
 	}
+	return len(p), nil
 }

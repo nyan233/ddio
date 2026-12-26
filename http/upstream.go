@@ -14,8 +14,8 @@ import (
 // request or starting a handler goroutine. Only return trusted addresses.
 type ReverseProxy struct {
 	Target string // TCP address or unix:// path
-	// Route runs inline on the reactor. When set it takes precedence over
-	// Target. An empty result selects the local handler, or 404 if unset.
+	// Route runs on the reactor and must not block. It takes precedence
+	// over Target. An empty result selects the local handler, or 404 if unset.
 	Route           func(*Header) string
 	HighWaterBytes  int           // pause reads at this queue size, default 64 KiB
 	MaxIdleConns    int           // across all targets, default 128, negative disables reuse

@@ -3,7 +3,6 @@ package http
 import (
 	"bytes"
 	"errors"
-	stdhttp "net/http"
 	"testing"
 
 	"github.com/nyan233/ddio"
@@ -32,84 +31,109 @@ func (s *recordingStream) SendMsg(parts ...[]byte) (int, error) {
 	return s.out.Len() - n, nil
 }
 
-func TestResponseFirstWrite(t *testing.T) {
+func TestReply(t *testing.T) {
 	for _, tc := range []struct {
-		name, length string
-		head         bool
-		wantErr      error
-		first, final string
+		method             string
+		status             int
+		body, length, want string
 	}{
-		{"fixed", "5", false, nil, "abc", "abcde"},
-		{"chunked", "", false, nil, "3\r\nabc\r\n", "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"},
-		{"head", "3", true, nil, "", ""},
-		{"oversize", "2", false, stdhttp.ErrContentLength, "", ""},
+		{"GET", 201, "abc", "3", "abc"},
+		{"HEAD", 200, "abc", "3", ""},
+		{"POST", 200, "", "0", ""},
+		{"GET", 204, "", "", ""},
+		{"GET", 304, "", "", ""},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := new(recordingStream)
-			w := responseWriter{conn: s, head: tc.head}
-			if tc.length != "" {
-				w.Header().Set("Content-Length", tc.length)
-			}
-			n, err := w.Write([]byte("abc"))
-			if err != tc.wantErr || (err == nil && n != 3) || (err != nil && n != 0) {
-				t.Fatalf("first write = %d, %v", n, err)
-			}
-			header, body, ok := bytes.Cut(s.out.Bytes(), []byte("\r\n\r\n"))
-			if !ok || !bytes.HasPrefix(header, []byte("HTTP/1.1 200 OK\r\n")) || string(body) != tc.first || s.writes != 1 {
-				t.Fatalf("%d submissions: %q", s.writes, s.out.String())
-			}
-			if !tc.head && err == nil {
-				if n, err := w.Write([]byte("de")); err != nil || n != 2 {
-					t.Fatalf("second write = %d, %v", n, err)
-				}
-			}
-			w.finish()
-			_, body, _ = bytes.Cut(s.out.Bytes(), []byte("\r\n\r\n"))
-			if string(body) != tc.final {
-				t.Fatalf("final body = %q", body)
-			}
-		})
-	}
-}
-
-func TestResponseWriteError(t *testing.T) {
-	s := &recordingStream{err: errors.New("closed")}
-	w := responseWriter{conn: s}
-	for i := 0; i < 2; i++ {
-		if n, err := w.Write([]byte("abc")); n != 0 || err != s.err {
-			t.Fatalf("write = %d, %v", n, err)
-		}
-	}
-	w.finish()
-	if s.writes != 1 {
-		t.Fatalf("retried a failed write %d times", s.writes)
-	}
-}
-
-func TestResponseVectorAndExplicitHeaders(t *testing.T) {
-	data := bytes.Repeat([]byte("z"), 8192)
-	for _, explicit := range []bool{false, true} {
 		s := new(recordingStream)
-		w := responseWriter{conn: s}
-		w.Header().Add("Content-Length", "8192")
-		w.Header().Add("Content-Length", "3")
-		if explicit {
-			w.WriteHeader(201)
-			w.Flush()
-			if s.writes != 1 || !bytes.HasPrefix(s.out.Bytes(), []byte("HTTP/1.1 201 Created\r\n")) {
-				t.Fatal("explicit status did not flush immediately")
+		c := &Ctx{client: &client{conn: s}, header: Header{Method: []byte(tc.method), Close: true}}
+		v := []byte("one")
+		if err := c.AddHeader("X-Test", v); err != nil {
+			t.Fatal(err)
+		}
+		v[0] = 'X'
+		if err := c.AddHeader("X-Test", []byte("two")); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Reply(tc.status, "text/plain", []byte(tc.body)); err != nil {
+			t.Fatal(err)
+		}
+		head, body, ok := bytes.Cut(s.out.Bytes(), headerEnd)
+		if !ok || !bytes.Contains(head, []byte("X-Test: one\r\nX-Test: two\r\n")) ||
+			!bytes.Contains(head, []byte("Connection: close")) || string(body) != tc.want || s.writes != 1 {
+			t.Fatalf("%s %d: %q", tc.method, tc.status, s.out.String())
+		}
+		if tc.length == "" {
+			if bytes.Contains(head, []byte("Content-Length")) {
+				t.Fatal(s.out.String())
+			}
+		} else if !bytes.Contains(head, []byte("Content-Length: "+tc.length)) {
+			t.Fatal(s.out.String())
+		}
+		if c.Reply(200, "", nil) != ErrResponseSent || c.AddHeader("X-Late", nil) != ErrResponseSent || s.writes != 1 {
+			t.Fatal("accepted a late response")
+		}
+	}
+}
+
+func TestResponseValidation(t *testing.T) {
+	s := new(recordingStream)
+	c := &Ctx{client: &client{conn: s}}
+	for _, k := range []string{"", "bad key", "X-Test\r\nX-Injected", "coNTent-Length", "Transfer-Encoding", "Trailer", "Connection", "Content-Type", "Upgrade"} {
+		if err := c.AddHeader(k, nil); err != ErrInvalidResponse {
+			t.Fatalf("accepted %q", k)
+		}
+	}
+	if c.AddHeader("X-Test", []byte("bad\nline")) != ErrInvalidResponse || c.Reply(200, "bad\rtype", nil) != ErrInvalidResponse {
+		t.Fatal("invalid field accepted")
+	}
+	for _, status := range []int{0, 100, 101, 204, 205, 304, 600} {
+		if c.Reply(status, "", []byte("body")) != ErrInvalidResponse {
+			t.Fatalf("accepted response %d", status)
+		}
+	}
+	if s.writes != 0 {
+		t.Fatal("invalid response submitted")
+	}
+	s.err = errors.New("closed")
+	if err := c.Reply(200, "", nil); err != s.err {
+		t.Fatal(err)
+	}
+	if err := c.Reply(200, "", nil); err != ErrResponseSent || s.writes != 1 {
+		t.Fatal("retried failed write")
+	}
+}
+
+func TestStreamWrite(t *testing.T) {
+	for _, m := range []string{"HEAD", "GET"} {
+		s := new(recordingStream)
+		c := &Ctx{client: &client{conn: s}, header: Header{Method: []byte(m)}}
+		w, err := c.Stream(201, "text/plain")
+		if err != nil || s.writes != 1 {
+			t.Fatal(err, s.writes)
+		}
+		for _, part := range []string{"abc", "", "de"} {
+			if n, err := w.Write([]byte(part)); n != len(part) || err != nil {
+				t.Fatal(n, err)
 			}
 		}
-		if n, err := w.Write(data); err != nil || n != len(data) {
-			t.Fatalf("write = %d, %v", n, err)
+		if _, err := c.Stream(200, ""); err != ErrResponseSent {
+			t.Fatal(err)
 		}
-		w.finish()
-		head, body, ok := bytes.Cut(s.out.Bytes(), []byte("\r\n\r\n"))
-		if !ok || bytes.Count(head, []byte("Content-Length:")) != 1 || !bytes.Equal(body, data) || w.left != 0 {
-			t.Fatalf("unexpected framing: %q, body bytes %d", head, len(body))
+		head, b, _ := bytes.Cut(s.out.Bytes(), headerEnd)
+		if m == "HEAD" {
+			if len(b) != 0 || s.writes != 1 {
+				t.Fatal(s.out.String())
+			}
+			continue
 		}
-		if (!explicit && s.writes != 1) || (explicit && s.writes != 2) {
-			t.Fatalf("explicit=%t, submissions=%d", explicit, s.writes)
+		if !bytes.Contains(head, []byte("Transfer-Encoding: chunked")) || string(b) != "3\r\nabc\r\n2\r\nde\r\n" || s.writes != 3 {
+			t.Fatal(s.out.String())
+		}
+		s.err = errors.New("closed")
+		if _, err := w.Write([]byte("x")); err != s.err {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("x")); err != s.err || s.writes != 4 {
+			t.Fatal(err, s.writes)
 		}
 	}
 }

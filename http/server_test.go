@@ -348,6 +348,8 @@ func TestServerRequestTimeout(t *testing.T) {
 
 func TestServerConfig(t *testing.T) {
 	for _, cfg := range []ServerConfig{
+		{Engine: ddio.EngineConfig{MultiAddr: []string{"127.0.0.1:0"}, Handler: ddio.Handler{OnRead: func(ddio.Conn) {}}}},
+		{Engine: ddio.EngineConfig{MultiAddr: []string{"127.0.0.1:0"}}, MaxBodyBytes: -1},
 		{}, {Engine: ddio.EngineConfig{MultiAddr: []string{"udp://127.0.0.1:0"}}},
 		{Proxy: &ReverseProxy{Target: "udp4://127.0.0.1:1"}, Engine: ddio.EngineConfig{MultiAddr: []string{"127.0.0.1:0"}}},
 		{Engine: ddio.EngineConfig{MultiAddr: []string{"127.0.0.1:0"}, HandlerWorkers: 2}},

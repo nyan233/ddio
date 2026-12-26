@@ -14,10 +14,13 @@ func errorResponse(code int) []byte {
 }
 
 var (
+	continueResponse  = []byte("HTTP/1.1 100 Continue\r\n\r\n")
 	badRequest        = errorResponse(400)
 	notFound          = errorResponse(404)
+	bodyTooLarge      = errorResponse(413)
 	expectationFailed = errorResponse(417)
 	headerTooLarge    = errorResponse(431)
+	internalError     = errorResponse(500)
 	notImplemented    = errorResponse(501)
 	upstreamError     = errorResponse(502)
 )

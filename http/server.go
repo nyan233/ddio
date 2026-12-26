@@ -3,7 +3,6 @@ package http
 import (
 	"errors"
 	"net"
-	stdhttp "net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,22 +11,23 @@ import (
 	"github.com/nyan233/ddio"
 )
 
-// The HTTP handler interfaces are shared with net/http. Existing handlers
-// and middleware, including ServeMux, can be used directly.
-type (
-	Handler        = stdhttp.Handler
-	HandlerFunc    = stdhttp.HandlerFunc
-	Request        = stdhttp.Request
-	ResponseWriter = stdhttp.ResponseWriter
-)
+// Handler runs in a separate goroutine for each local request.
+// Requests on one connection are served in order.
+// The Ctx and its borrowed data are valid only until the function returns.
+type Handler func(*Ctx)
+
+// DefaultMaxBodyBytes limits buffered local requests, after chunk decoding.
+const DefaultMaxBodyBytes = 4 << 20
 
 // ServerConfig configures a plain HTTP/1.1 server. Engine supplies listeners,
 // reactors and write limits. The server owns the engine callbacks and Session.
 type ServerConfig struct {
 	Engine         ddio.EngineConfig
-	Handler        Handler       // defaults to net/http.DefaultServeMux for a standalone server
+	Handler        Handler       // local requests without a handler receive 404
+	StreamBody     bool          // start at headers and read via Ctx.Read
 	Proxy          *ReverseProxy // optional streaming routes, unmatched requests go to Handler
 	MaxHeaderBytes int           // default 16 KiB per header block
+	MaxBodyBytes   int           // local requests only; zero defaults to 4 MiB buffered, unlimited streaming
 	RequestTimeout time.Duration // first byte through response drain, default 2m
 	IdleTimeout    time.Duration // keep-alive, zero disables
 }
@@ -64,7 +64,6 @@ func streamAddress(addr string) bool {
 }
 
 // ListenAndServe starts a server at addr and waits for it to stop.
-// A nil handler uses net/http.DefaultServeMux.
 func ListenAndServe(addr string, handler Handler) error {
 	if addr == "" {
 		addr = ":80"
@@ -86,7 +85,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	h := cfg.Engine.Handler
 	if h.OnOpen != nil || h.OnClose != nil || h.OnData != nil || h.OnRead != nil || cfg.Engine.HandlerWorkers != 0 {
-		return nil, errors.New("ddio/http: server requires an unused inline handler")
+		return nil, errors.New("ddio/http: leave Engine.Handler and Engine.HandlerWorkers unset")
 	}
 	for _, addr := range cfg.Engine.MultiAddr {
 		if !streamAddress(addr) {
@@ -99,8 +98,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			return nil, err
 		}
 		cfg.Proxy = &proxy
-	} else if cfg.Handler == nil {
-		cfg.Handler = stdhttp.DefaultServeMux
+	}
+	if cfg.MaxBodyBytes == 0 && !cfg.StreamBody {
+		cfg.MaxBodyBytes = DefaultMaxBodyBytes
 	}
 	if cfg.MaxHeaderBytes == 0 {
 		cfg.MaxHeaderBytes = DefaultMaxHeaderBytes
@@ -108,7 +108,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.RequestTimeout == 0 {
 		cfg.RequestTimeout = 2 * time.Minute
 	}
-	if cfg.MaxHeaderBytes < 1 || cfg.RequestTimeout < 0 || cfg.IdleTimeout < 0 {
+	if cfg.MaxHeaderBytes < 1 || cfg.MaxBodyBytes < 0 || cfg.RequestTimeout < 0 || cfg.IdleTimeout < 0 {
 		return nil, errors.New("ddio/http: invalid limit or timeout")
 	}
 	srv := &Server{cfg: cfg, ready: make(chan struct{})}
@@ -146,7 +146,7 @@ type exchange struct {
 	req, res                              flow
 	up                                    *upstream
 	cancel                                func()
-	local                                 *localRequest
+	local                                 *Ctx
 	head, saved                           []byte // pending dial or a pipelined suffix of one read
 	closeClient, closeUp, final, finished bool
 }
@@ -168,6 +168,9 @@ func (s *client) release() {
 	}
 	if x.local != nil {
 		x.local.stop()
+		if !x.local.running {
+			putCtx(x.local)
+		}
 	}
 	if x.cancel != nil {
 		x.cancel()
@@ -214,7 +217,20 @@ func (srv *Server) onRead(c ddio.Conn) {
 func (s *client) readClient() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing || s.x != nil && (s.x.cancel != nil || s.x.req.done || s.x.req.blocked || s.x.final) {
+	x := s.x
+	// With a buffered request still executing, a read event may be EOF.
+	// Observe disconnects so Context can be canceled. If the peer instead
+	// pipelines more data, bound read-ahead to one saved suffix.
+	if !s.closing && x != nil && x.local != nil && x.req.done && len(x.saved) == 0 {
+		w := takeWork()
+		defer putWork(w)
+		if n, _ := s.conn.Read(w.buf[:]); n > 0 {
+			x.saved = w.save(w.buf[:n])
+			s.enable(false)
+		}
+		return
+	}
+	if s.closing || x != nil && (x.cancel != nil || x.req.done || x.req.blocked || (x.final && x.local == nil)) {
 		s.enable(false)
 		return
 	}
