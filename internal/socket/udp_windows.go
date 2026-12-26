@@ -2,6 +2,7 @@ package socket
 
 import (
 	"io"
+	"math/bits"
 	"syscall"
 	"unsafe"
 
@@ -65,13 +66,44 @@ func RecvPacket(fd int, b []byte) (int, Addr, error) {
 	return int(n), src, err
 }
 
+// windows.WSASendto casts a smaller inet address to *RawSockaddrAny, which
+// fails checkptr. Give WSASendTo full-sized storage and the actual address
+// length. Windows is little-endian, but ports use network byte order.
+func packetSockaddr(raw *windows.RawSockaddrAny, to Addr) (*windows.RawSockaddrAny, int32, error) {
+	switch a := to.(type) {
+	case nil: // Connected socket.
+		return nil, 0, nil
+	case *inet4:
+		if uint(a.Port) > 65535 {
+			return nil, 0, syscall.EINVAL
+		}
+		v := (*windows.RawSockaddrInet4)(unsafe.Pointer(raw))
+		*v = windows.RawSockaddrInet4{Family: ipv4, Port: bits.ReverseBytes16(uint16(a.Port)), Addr: a.Addr}
+		return raw, int32(unsafe.Sizeof(*v)), nil
+	case *inet6:
+		if uint(a.Port) > 65535 {
+			return nil, 0, syscall.EINVAL
+		}
+		v := (*windows.RawSockaddrInet6)(unsafe.Pointer(raw))
+		*v = windows.RawSockaddrInet6{Family: ipv6, Port: bits.ReverseBytes16(uint16(a.Port)), Addr: a.Addr, Scope_id: a.ZoneId}
+		return raw, int32(unsafe.Sizeof(*v)), nil
+	default:
+		return nil, 0, syscall.EAFNOSUPPORT
+	}
+}
+
 func SendPacket(fd int, parts [][]byte, to Addr) (int, error) {
+	var raw windows.RawSockaddrAny
+	addr, size, err := packetSockaddr(&raw, to)
+	if err != nil {
+		return 0, err
+	}
 	bufs := make([]windows.WSABuf, len(parts))
 	for i, b := range parts {
 		bufs[i] = packetBuffer(b)
 	}
 	var n uint32
-	err := windows.WSASendto(windows.Handle(fd), &bufs[0], uint32(len(bufs)), &n, 0, to, nil, nil)
+	err = windows.WSASendTo(windows.Handle(fd), &bufs[0], uint32(len(bufs)), &n, 0, addr, size, nil, nil)
 	switch err {
 	case windows.WSAEWOULDBLOCK:
 		err = syscall.EAGAIN
