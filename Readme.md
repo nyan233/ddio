@@ -8,52 +8,23 @@
 
 | 使用场景 | 配置 | 谁来读取和处理 |
 | --- | --- | --- |
-| 直接处理字节或完整的 UDP 数据报 | [`OnData`](#接入-go-项目) | 默认由 Reactor 读取并调用回调 |
+| 直接处理字节或完整的 UDP 数据报 | [`OnData`](#快速开始) | 默认由 Reactor 读取并调用回调 |
 | 已有 Reader，需要控制每次读多少 | [`OnRead`](#自定义读取) | Reactor 通知应用，应用调用 `c.Read` 或 `ReadFrom` |
 | 在 `OnData` 中执行耗时业务 | [`OnData` + `HandlerWorkers > 0`](#worker-模式) | 固定的 Worker 读取并串行处理同一连接的数据 |
 
 每条连接固定在一个 Reactor 上。业务 goroutine 可以在读回调返回后写响应。流式连接优先直写，多个 goroutine 竞争同一条连接时会合并小包发送。
 
-[快速开始](#快速开始) · [连接与写入](#连接与写入) · [流式转发](#多段发送与流式转发) · [平台支持](#平台支持) · [容量实测](#容量实测) · [测试与文档](#测试与文档)
+[快速开始](#快速开始) · [连接与写入](#连接与写入) · [流式转发](#多段发送与流式转发) · [平台支持](#平台支持) · [容量实测](#容量实测) · [测试与文档](#测试与文档) · [ddio/http](http/README.md)
 
 > [!NOTE]
-> 本文对应 [v0.2.1 正式版](https://github.com/nyan233/ddio/tree/v0.2.1)。已有 Go 项目可直接按[接入说明](#接入-go-项目)安装。从 `v0.1.0` 升级前，请先查看[旧接口迁移说明](docs/refactor.md#7-旧接口迁移)。
+> 本文对应 [v0.3.0](https://github.com/nyan233/ddio/tree/v0.3.0)。从 `v0.1.0` 升级前，请先查看[旧接口迁移说明](docs/refactor.md#7-旧接口迁移)。
 
 ## 快速开始
 
-使用 Go 1.19 或更高版本，从源码启动 [HTTP 示例](example/http-echo/)。请确保本机 8080 端口空闲。
+使用 Go 1.19 或更高版本。在已有 Go 模块中运行以下命令。如果在空目录试用，先执行 `go mod init example.com/echo`。
 
 ```sh
-git clone --depth 1 --branch v0.2.1 https://github.com/nyan233/ddio.git
-cd ddio
-go run ./example/http-echo
-```
-
-另开一个终端发起请求。
-
-```console
-$ curl http://127.0.0.1:8080/
-Hello World!
-```
-
-示例只处理无请求体的 HTTP GET。[处理代码](example/internal/echo/server.go) 展示了如何用 `ddio/http.Parser` 处理分片和流水线请求。
-
-### HTTP/1.1 服务
-
-[`ddio/http`](http/README.md) 提供 `ListenAndServe`、`Server` 和独立的增量解析器。服务端可以直接使用标准库的 `http.Handler`、`http.ServeMux` 和中间件。详见[启动 HTTP 服务](http/README.md#启动-http-服务)。
-
-如果需要流式转发，保持上面的示例运行，另开终端启动[反向代理示例](example/http-proxy/)，然后访问 `http://127.0.0.1:8081/`。
-
-```sh
-go run ./example/http-proxy -listen 127.0.0.1:8081 -upstream 127.0.0.1:8080
-```
-
-## 接入 Go 项目
-
-在已有 Go 模块的根目录执行以下命令，安装 ddio `v0.2.1` 正式版。如果在空目录试用，先执行 `go mod init example.com/echo`。
-
-```sh
-go get github.com/nyan233/ddio@v0.2.1
+go get github.com/nyan233/ddio@v0.3.0
 ```
 
 将以下代码保存为 `main.go`，执行 `go run .`。同一个 Engine 在本机的 9000 端口分别监听 TCP 和 UDP，两者共用一个回显函数。
@@ -140,7 +111,7 @@ func frameHandler() ddio.Handler {
 
 快速分帧、协议解析等短任务建议留在 Reactor 上，省去跨 goroutine 派发的开销。如果 `OnData` 需要等待业务处理，启用 Worker 后，Reactor 仍能处理其他连接、写积压和截止时间。
 
-将 [TCP 和 UDP 回显示例](#接入-go-项目)里的 `NewEngine` 调用替换为下面这段代码，重启后可以沿用同一组 `nc` 命令验证。
+将 [TCP 和 UDP 回显示例](#快速开始)里的 `NewEngine` 调用替换为下面这段代码，重启后可以沿用同一组 `nc` 命令验证。
 
 ```go
 e, err := ddio.NewEngine(ddio.EngineConfig{
@@ -256,7 +227,7 @@ go test -race ./...
 go test -run '^$' -bench '^(BenchmarkPoolFIFO|BenchmarkTCPHandler|BenchmarkTCPStreamWrite|BenchmarkUDPReceivePerPacket)$' -benchmem .
 ```
 
-[接口定义](interface.go) · [配置与默认值](config.go) · [Reactor 设计](docs/refactor.md) · [CI 配置](.github/workflows/ci.yml) · [带 pprof 的示例](example/http-echo-pprof/)
+[接口定义](interface.go) · [配置与默认值](config.go) · [Reactor 设计](docs/refactor.md) · [CI 配置](.github/workflows/ci.yml)
 
 <details>
 <summary>从旧版或早期预览版迁移</summary>
